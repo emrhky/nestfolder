@@ -9,6 +9,20 @@ manage it like any other folder.
 > **Supports retail firmware 3.60–3.74 and devkit/testkit firmware
 > 3.600.011–3.730.011.** Tested on a real Vita on 3.65; other firmwares were checked against their SceShell binaries.
 
+> [!WARNING]
+> **Do not use nestfolder together with
+> [livearea_nolimits](https://github.com/devnoname120/livearea_nolimits).**
+> Both plugins modify the same SceShell icon-loading code, and the combination
+> is not supported. If you already use livearea_nolimits, don't install
+> nestfolder.
+>
+> If you want to switch from livearea_nolimits to nestfolder, first bring your
+> home screen back within the stock limits (at most 10 pages, 100 icons on the
+> home screen and 500 apps in total). Then remove livearea_nolimits, reboot,
+> and only then install nestfolder. Removing livearea_nolimits while your layout
+> exceeds those limits can stop the Vita from booting to the home screen, and
+> holding L at boot does not fix that.
+
 ## Features
 
 - Open a folder inside another folder (two levels). Circle or tapping outside goes back.
