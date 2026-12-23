@@ -21,6 +21,8 @@
   back to the home screen.
 - An app dropped onto an inner folder shows up in its icon right away.
 - An inner folder is removed when its last app is dragged out.
+- Deleting the last app of an inner folder also removes that folder from the outer
+  folder's list, not only from the screen.
 - Installer: repairs damaged indexes in `app.db` ("missing from index
   idx_theme_time") instead of stopping.
 - Installer: `config.txt` is left untouched when the plugin line is already there.
