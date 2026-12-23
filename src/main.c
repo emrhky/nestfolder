@@ -392,6 +392,9 @@ static void pend_flush(void)
 static int dragout_wanted(uint32_t lr, uint32_t parent_obj);
 static void dragout_handoff(uint32_t inner, uint32_t parent_obj, uint32_t parent_ctrl);
 static int skip_closing_capture;
+static uint32_t remove_close_ret;    /* RemoveApp icindeki kapatma cagrisinin donusu */
+static void inner_removed(uint32_t inner, uint32_t pobj);
+static void find_remove_close(const uint8_t *seg0, const shell_profile_t *p);
 
 static uint32_t open_hook(uint32_t h, uint32_t a, uint32_t b, uint32_t c)
 {
@@ -461,8 +464,16 @@ static uint32_t close_hook(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3)
 		handoff = is_fake_item(closing) && dragout_wanted(lr, ps->obj);
 		if (handoff) dragout_handoff(closing, ps->obj, ps->ctrl);
 	}
+	/* Ic klasorun son uygulamasi silindi: Shell klasoru de sildi */
+	uint32_t gone = closing && remove_close_ret && (lr | 1u) == remove_close_ret &&
+	                is_fake_item(closing) && nest_stack[nest_depth - 1] >= 0
+	                ? hslots[nest_stack[nest_depth - 1]].obj : 0;
 	uint32_t r = ((fn4_t)TAI_NEXT(ref_close))(a0, a1, a2, a3);
 	if (in_internal || open_folder_now() != 0) return r;
+	if (gone && !is_fake_item(gone)) {
+		inner_removed(closing, gone);
+		closing = 0;
+	}
 	/* Ic klasor kapandi. Shell icerigi app.db'ye yazan isi kapanista kuyruga
 	 * koydu; cizimi simdi istersek ondan sonra calisir ve yeni icerigi okur. */
 	if (closing && is_fake_item(closing) && !handoff && !skip_closing_capture)
@@ -787,6 +798,12 @@ static void request_capture(uint32_t item)
  *  kez ust klasorun icine girene kadar cikis suresi sifirlanir; girmeden
  *  birakilirsa ust klasorun ilk bos yuvasina konur.
  *
+ *  Tuslarla tasirken (kare + yon tuslari) simgenin parmaktan gelen bir yeri
+ *  yok: Shell, yuvasi olmayan simgenin baslangic yuvasini birakma hedefinden
+ *  okur (MoveDrag; hedef bossa hicbir sey yapmaz). Klasoru ustunde bekleyerek
+ *  acista hedef o klasordur. Ust klasoru acarken hedef olarak onun kopyasi
+ *  (key_tgt) verilir; sayfa yuklenince kopyanin yuvasi ilk bos yuva yapilir.
+ *
  *  Ust klasorde yer yoksa hicbiri yapilmaz: eskisi gibi ana ekrana gider.
  *
  *  Bosalan ic klasor: Shell bosalan klasoru yalnizca ana ekran sayfalarinda
@@ -868,12 +885,49 @@ static void dragout_handoff(uint32_t inner, uint32_t pobj, uint32_t pctrl)
 	mv_handoff = 1;
 }
 
+static void set_drop_target(uint32_t obj, uint32_t ctrl)
+{
+	ref_add(ctrl);
+	*(uint32_t *)drop_target = obj;
+	*(uint32_t *)(drop_target + 4) = ctrl;
+}
+
+/* Tuslarla tasima icin gecici birakma hedefi: ust klasorun ogesinin kopyasi */
+static uint32_t key_tgt[0x48 / 4], key_ctrl[4];
+static int key_ready;               /* yuvasi secildi */
+static int page_opened(uint32_t page);
+static void key_begin(void)
+{
+	uint32_t k = (uint32_t)key_tgt;
+	cpy32(key_tgt, ho.pobj, sizeof(key_tgt));
+	key_ctrl[0] = k; key_ctrl[1] = 0x40000000; key_ctrl[2] = 0x40000000;
+	key_ctrl[3] = (uint32_t)fake_deleter;
+	key_tgt[0x40 / 4] = k;
+	key_tgt[0x44 / 4] = (uint32_t)key_ctrl;
+	key_ready = 0;
+	set_drop_target(k, (uint32_t)key_ctrl);
+}
+/* Sayfa yuklendi: baslangic yuvasini sec. 1: bu kareyi atla, Shell bir sonraki
+ * karede simgeyi o yuvaya goturur */
+static int key_pick(uint32_t page)
+{
+	if (key_ready || rd32(drop_target) != (uint32_t)key_tgt || !page_opened(page)) return 0;
+	for (uint32_t k = 0; k < 10; k++)
+		if (!rd32(page + 8 + 8 * k)) {
+			key_tgt[0x20 / 4] = k;
+			key_ready = 1;
+			return 1;
+		}
+	return 0;
+}
+
 /* iconMove(sayfa, oge&, tutuldu, evre) -> surumenin gececegi sayfa ya da 0 */
 static uint32_t move_hook(uint32_t page, uint32_t icon, uint32_t held, uint32_t phase)
 {
+	int guard = dragout_on && ho.on && !ho.inside && page == open_folder_now();
+	if (guard && phase != 3 && phase != 4 && key_pick(page)) return 0;
 	mv_icon = icon ? rd32(icon) : 0;
 	mv_handoff = 0;
-	int guard = dragout_on && ho.on && !ho.inside && page == open_folder_now();
 	/* evre 3/4: tuslarla bilerek cikis */
 	if (guard && phase != 3 && phase != 4) *(uint32_t *)leave_time = 0;
 	uint32_t r = ((fn4_t)TAI_NEXT(ref_move))(page, icon, held, phase);
@@ -886,6 +940,9 @@ static uint32_t move_hook(uint32_t page, uint32_t icon, uint32_t held, uint32_t 
 			/* Shell'in ana ekrandan klasore giriste yaptigi gibi */
 			*(uint8_t *)entered_flag = 1;
 			*(uint8_t *)opened_flag = 1;
+			/* Tuslarla tasima: baslangic yuvasi birakma hedefinden okunur */
+			if ((phase == 3 || phase == 4) && !rd32(drop_target))
+				key_begin();
 		}
 	} else if (guard && page == open_folder_now() && rd32(page + 0x5c) != 0xFFFFFFFFu) {
 		ho.inside = 1;
@@ -940,17 +997,19 @@ static void list_remove(uint32_t folder, uint32_t rec)
 	if (folder && tid) ((fn4_t)TAI_NEXT(ref_fldel))(folder, tid, 0, 0);
 }
 
+/* Shell silinen klasoru yalnizca ana ekranda arar: ust klasorun listesinden
+ * de cikar ve resmini yenile (app.db'den satiri Shell sildi) */
+static void inner_removed(uint32_t inner, uint32_t pobj)
+{
+	list_remove(pobj, rd32(inner + 0x34));
+	request_capture(pobj);
+}
+
 static int page_opened(uint32_t page)
 {
 	return (((uint32_t (*)(uint32_t))rd32(rd32(page) + 0x24))(page) & 0xff) != 0;
 }
 static int page_index(uint32_t page) { return (int)((fn1_t)rd32(rd32(page) + 0x1c))(page); }
-static void set_drop_target(uint32_t obj, uint32_t ctrl)
-{
-	ref_add(ctrl);
-	*(uint32_t *)drop_target = obj;
-	*(uint32_t *)(drop_target + 4) = ctrl;
-}
 
 /* iconMoveEnd(sayfa, oge&) */
 static uint32_t moveend_hook(uint32_t page, uint32_t icon, uint32_t a2, uint32_t a3)
@@ -965,6 +1024,13 @@ static uint32_t moveend_hook(uint32_t page, uint32_t icon, uint32_t a2, uint32_t
 		uint32_t lo = rd32(ho.rec), hi = rd32(ho.rec + 4);
 		uint32_t ni = page_find(fc, lo, hi);
 		uint32_t tgt = rd32(drop_target), nictrl = ni ? rd32(ni + 0x44) : 0;
+		if (tgt == (uint32_t)key_tgt) {
+			/* Tuslarla cikildi, daha yerlesmeden birakildi: hedef yalnizca
+			 * baslangic yuvasi icindi (move_hook) */
+			*(uint32_t *)drop_target = 0;
+			*(uint32_t *)(drop_target + 4) = 0;
+			tgt = 0;
+		}
 		/* Yeniden acilan ust klasorun kaydi app.db'nin eski halinden geldi:
 		 * uygulama ic klasorun listesinde duruyor, cikar */
 		if (ni && rd32(ni + 0x34) != ho.rec) list_remove(ni, rec);
@@ -1536,6 +1602,7 @@ static void install_hooks(void)
 		nest_log("[tid] new folder signature mismatch");
 	}
 	install_dragout(ti.modid, seg0, p);
+	find_remove_close(seg0, p);
 	install_newfolder(ti.modid, seg0, p);
 	nest_log("[nest] hooks: folder=%s list=%s drop=%s icon=%s refresh=%s subicon=%s titleId=%s dragout=%s newfolder=%s",
 	         uid_open >= 0 ? "ok" : "-", uid_fladd >= 0 && uid_fldel >= 0 ? "ok" : "-",
@@ -1601,6 +1668,19 @@ static void install_dragout(SceUID modid, const uint8_t *seg0, const shell_profi
 	if (uid_layout >= 0) uid_moveend = hook_at(&ref_moveend, modid, MOVEEND, (const void *)moveend_hook);
 	if (uid_moveend >= 0) uid_move = hook_at(&ref_move, modid, MOVE, (const void *)move_hook);
 	dragout_on = uid_move >= 0;
+}
+
+/* RemoveApp'in "klasorun son uygulamasi silindi, sayfasini kapat" cagrisi.
+ * Kanca degil: yalnizca close_hook'un donus adresini tanimasi icin. */
+static void find_remove_close(const uint8_t *seg0, const shell_profile_t *p)
+{
+	/* ldr r1,[r1,#0xfc]; cbz; ldr r1,[r1,#0x68]; cmp r1,r0; bne; movs r0,#0; bl close */
+	static const uint8_t X_RM[] = {0xd1,0xf8,0xfc,0x10,0x31,0xb1,0x89,0x6e,0x81,0x42,0x03,0xd1,0x00,0x20};
+	uint32_t call = 0xAEF8E + p->isfolder - 0xCF74C;
+	if (uid_close < 0 || uid_fldel < 0 || uid_capture < 0) return;
+	if (code_matches(seg0 + call - sizeof(X_RM), X_RM, sizeof(X_RM)) &&
+	    thumb_bl_targets(seg0 + call, seg0 + p->folder_close))
+		remove_close_ret = ((uint32_t)seg0 + call + 4) | 1u;
 }
 
 static uint32_t thumb_blx_target(const uint8_t *code)
