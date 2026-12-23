@@ -56,11 +56,26 @@ jobs:
           name: nestfolder-${{ github.sha }}
           path: dist/*
 
+      # Sürüm metni: güncelleme uyarısı + CHANGELOG.md'deki ilgili bölüm
+      # (GitHub satır sonlarını olduğu gibi gösterir: maddeler tek satıra toplanır)
+      - name: Release notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          {
+            echo '> [!IMPORTANT]'
+            echo '> **Installing the VPK is not enough.** Open the app and choose **Install / update** to install or update the plugin itself.'
+            echo
+            awk -v v="## ${GITHUB_REF_NAME#v}" '$0 == v {p = 1; next} /^## / {p = 0} p' CHANGELOG.md |
+              awk '/^  [^ ]/ {sub(/^ +/, ""); printf " %s", $0; next} {if (NR > 1) print ""; printf "%s", $0} END {print ""}'
+          } > notes.md
+          cat notes.md
+
       - name: Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
+          body_path: notes.md
           generate_release_notes: true
 
   tests:
