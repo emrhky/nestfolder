@@ -39,7 +39,7 @@ nest_create_self(nestfolder.suprx nestfolder CONFIG exports.yml UNSAFE)
 #  Kurulum uygulamasi (VPK); eklenti payload/ altina gomulur
 # ------------------------------------------------------------------
 set(INSTALLER_TITLEID "NESTF0001")
-set(INSTALLER_VERSION "01.03")
+set(INSTALLER_VERSION "01.10")
 
 add_executable(nestfolder_installer
     installer/src/main.c
@@ -47,6 +47,11 @@ add_executable(nestfolder_installer
     installer/src/cfg.c
     installer/src/vfs_sceio.c)
 target_include_directories(nestfolder_installer PRIVATE installer/src)
+# vita-elf-create, SCE verisi icin kod bolumunun sonunda ~2 KB bosluk ister;
+# kod 64 KB sinirinin hemen altina denk gelirse "segment 1 overlaps" hatasi
+# verir. Boyut icin derlemek pay birakir.
+target_compile_options(nestfolder_installer PRIVATE -Os -ffunction-sections -fdata-sections)
+target_link_options(nestfolder_installer PRIVATE -Wl,--gc-sections)
 target_link_libraries(nestfolder_installer
     SceSqlite_stub SceSysmodule_stub SceDisplay_stub SceCtrl_stub
     ScePower_stub SceShellSvc_stub SceIofilemgr_stub SceAppUtil_stub)

@@ -1,5 +1,18 @@
 """3.65 app.db semasina benzeyen test veritabani uretir."""
 import sqlite3, sys
+def break_index(path, kind):
+    """Dizinde eksik satir birakir: kosullu dizin kurup kosulu semadan siler."""
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE tbl_theme (id INTEGER PRIMARY KEY, title TEXT, time INT)")
+    db.executemany("INSERT INTO tbl_theme(title,time) VALUES (?,?)", [("t%d" % i, 7 if kind == "dup" else i) for i in range(20)])
+    u = "UNIQUE " if kind == "dup" else ""
+    db.execute("CREATE %sINDEX idx_theme_time ON tbl_theme(time) WHERE id = 1" % u if kind == "dup"
+               else "CREATE INDEX idx_theme_time ON tbl_theme(time) WHERE id <> 16")
+    db.commit()
+    db.execute("PRAGMA writable_schema=ON")
+    db.execute("UPDATE sqlite_master SET sql = substr(sql, 1, instr(sql, ' WHERE') - 1) WHERE name = 'idx_theme_time'")
+    db.commit(); db.close()
+
 def make(path, full_main=False, extra_nested=False):
     db = sqlite3.connect(path)
     db.executescript("""
@@ -31,3 +44,5 @@ def make(path, full_main=False, extra_nested=False):
     db.commit(); db.close()
 if __name__ == "__main__":
     make(sys.argv[1], "full" in sys.argv, "deep" in sys.argv)
+    if "badidx" in sys.argv: break_index(sys.argv[1], "missing")
+    if "dupidx" in sys.argv: break_index(sys.argv[1], "dup")

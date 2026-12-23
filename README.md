@@ -6,33 +6,40 @@ The stock Vita lets you group apps into folders, but a folder can't hold another
 folder. nestfolder adds that: you can put a folder inside a folder, open it, and
 manage it like any other folder.
 
-> **Supports retail firmware 3.60–3.74 and devkit/testkit firmware
-> 3.600.011–3.730.011.** Tested on a real Vita on 3.65; other firmwares were checked against their SceShell binaries.
+> [!IMPORTANT]
+> **Installing or updating the VPK is not enough.** The VPK is only the installer.
+> Open the app and choose **Install / update** to install or update the plugin itself.
 
-> [!WARNING]
-> **Do not use nestfolder together with
-> [livearea_nolimits](https://github.com/devnoname120/livearea_nolimits).**
-> Both plugins modify the same SceShell icon-loading code, and the combination
-> is not supported. If you already use livearea_nolimits, don't install
-> nestfolder.
->
-> 
+**Firmware:** retail 3.60–3.74 and devkit/testkit 3.600.011–3.730.011.
+
+**Tested on a real Vita on 3.65, together with
+[livearea_nolimits](https://github.com/devnoname120/livearea_nolimits).** Other
+firmwares were only checked against their SceShell binaries. Using both plugins
+needs nestfolder 1.1.0 or newer.
+
 ## Features
 
 - Open a folder inside another folder (two levels). Circle or tapping outside goes back.
-- Drop a folder onto another folder in edit mode.
+- Drop a folder onto another folder in edit mode, or create a new folder inside a folder.
 - Move apps into an inner folder, rearrange them, rename the folder.
+- Drag an app out of an inner folder and it stays in the outer folder.
 - The outer folder's icon shows the inner folder, and icons update without a restart.
+- Save up to 5 home screen layouts and restore them from the installer app.
 
 ## Install
 
 1. In HENkaku settings, turn on **Enable Unsafe Homebrew**.
 2. Install `nestfolder.vpk` from the [Releases](../../releases) page with VitaShell and open it.
-3. Choose **Install / update**. The Vita restarts when it's done.
+3. In the app, choose **Install / update**. This installs the plugin; the Vita restarts when it's done.
 
 On first start the installer backs up your `app.db` and `config.txt` to
 `ux0:data/nestfolder/first_backup/`. Every action shows what it will change and
 asks for confirmation first.
+
+**To update,** install the new VPK, open it and choose **Install / update** again.
+Your folders stay as they are.
+The state before the update is saved, so you can use **Go back to the previous
+version** if something doesn't work.
 
 **To remove it,** use **Uninstall** in the same app. It moves your nested folders
 back to the home screen before removing the plugin. Don't just delete the plugin
@@ -44,8 +51,13 @@ use **Restore first backup** in the installer. Logs are in
 
 ## Known limits
 
-- Moving an app out of an inner folder sends it to the home screen, not to the outer folder.
-- After dropping an app onto an inner folder, its new icon shows the next time you open the outer folder.
+- Two levels only: a folder that already contains a folder can't be put into another
+  one. If you made a third level with an older version, its folder won't open; drag
+  the middle folder back to the home screen and it opens again.
+- If the outer folder is full, an app dragged out of an inner folder goes to the home screen.
+- Dragging out into the outer folder and creating a folder inside a folder were
+  built for 3.65. On a firmware where the Shell code differs, these two turn
+  themselves off; everything else keeps working.
 
 ## How it works
 

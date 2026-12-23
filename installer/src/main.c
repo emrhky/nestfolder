@@ -1,5 +1,5 @@
 /*
- * nestfolder kurulum uygulamasi (VPK) - 1.0.0
+ * nestfolder kurulum uygulamasi (VPK) - 1.1.0
  *
  * Dil: Vita sistem dili Turkce ise Turkce, degilse Ingilizce (lang.h).
  * Onay/geri tuslari sistemin "Enter" ayarina gore (X ya da O).
@@ -11,12 +11,17 @@
  *   Eski klasorlere titleId ver
  *   Kaldir                    ic klasorleri ana menuye cikarir, config
  *                             satirini ve eklenti dosyasini siler
+ *   Onceki surume don         son guncellemeden onceki eklenti dosyasini geri
+ *                             koyar; app.db ve config.txt'ye dokunmaz
+ *   Guncelleme oncesi duzene don   son guncellemeden onceki app.db
+ *   Kayitli duzenler          app.db'yi 5 yuvadan birine kaydeder / geri yukler
  *   Ilk yedege don            ilk acilista alinan app.db ve config.txt'yi
  *                             geri yukler
  *   Cikis
  *
  * Ilk acilista app.db ve config.txt bir kez ux0:data/nestfolder/first_backup/
- * icine yedeklenir (uygulama silinse de kalir). Eski surumun ilk_yedek/ ve
+ * icine yedeklenir; her guncellemeden once de app.db, config.txt ve eski
+ * eklenti before_update/ icine kaydedilir (yalnizca sonuncusu tutulur). (Uygulama silinse de kalir). Eski surumun ilk_yedek/ ve
  * kurulum/ klasorleri yeni adlarina tasinir. Islemler once calisma
  * kopyasinda hazirlanir; geri sayimdan sonra (geri tusu ile iptal edilebilir)
  * yazilir ve Vita hemen yeniden baslatilir.
@@ -31,6 +36,7 @@
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/power.h>
+#include <psp2/rtc.h>
 #include <psp2/shellutil.h>
 #include <psp2/sqlite.h>
 #include <psp2/sysmodule.h>
@@ -48,8 +54,8 @@
 #include "vfs_sceio.h"
 #include "vsqlite.h"
 
-#define APP_VERSION    "1.0.3"
-#define PLUGIN_VERSION "1.0.3"
+#define APP_VERSION    "1.1.0"
+#define PLUGIN_VERSION "1.1.0"
 
 int g_tr;   /* lang.h */
 
@@ -65,6 +71,17 @@ int g_tr;   /* lang.h */
 #define FIRST_UX0   FIRST_DIR "/config_ux0.txt"
 #define FIRST_DONE  FIRST_DIR "/done.txt"
 #define WORK_DIR    DATA_DIR "/installer"
+/* Son guncellemeden onceki hal. done.txt en son yazilir: yoksa yedek yarim. */
+#define UPD_DIR     DATA_DIR "/before_update"
+#define UPD_DB      UPD_DIR "/app.db"
+#define UPD_UR0     UPD_DIR "/config_ur0.txt"
+#define UPD_UX0     UPD_DIR "/config_ux0.txt"
+#define UPD_PLUGIN  UPD_DIR "/nestfolder.suprx"
+#define UPD_DONE    UPD_DIR "/done.txt"
+#define PLUGIN_LOG  DATA_DIR "/log.txt"
+/* Kullanicinin kaydettigi duzenler: layouts/N/app.db + info.txt (en son yazilir) */
+#define LAY_DIR     DATA_DIR "/layouts"
+#define LAY_N       5
 #define OLD_FIRST_DIR  DATA_DIR "/ilk_yedek"   /* kurulum 1.0/1.1 */
 #define OLD_FIRST_DONE "tamam.txt"
 #define OLD_WORK_DIR   DATA_DIR "/kurulum"
@@ -402,6 +419,14 @@ static int same_content(const char *path, const void *data, int len)
 	return ok;
 }
 
+/* Yedegin tamamlandi isareti: yarim yazilirsa silinir, tam yedek sanilmasin */
+static int write_mark(const char *path, const char *text)
+{
+	if (write_all(path, text, (int)strlen(text)) == 0) return 0;
+	sceIoRemove(path);
+	return -1;
+}
+
 /* Metin dosyasini guvenli degistir: tmp'ye yaz, dogrula, eskisini .old
  * yapip tmp'yi yerine koy. Basarisizlikta eskisini geri koyar. */
 static int replace_text(const char *path, const char *text)
@@ -528,10 +553,24 @@ typedef struct {
 	int db_ok;
 	db_stats_t st;
 	int first;           /* ilk yedek var */
+	int upd;             /* guncelleme oncesi yedek var */
+	char upd_ver[16];    /* o yedekteki eklentinin surumu ("?": bilinmiyor) */
 	char db_err[128];
 } status_t;
 
 static status_t S;
+
+/* text icinde key'den sonraki "1.2.3" bicimli surum; yoksa "?" */
+static void find_version(const char *text, const char *key, char out[16])
+{
+	const char *p = strstr(text, key);
+	int n = 0;
+	strcpy(out, "?");
+	if (!p) return;
+	p += strlen(key);
+	while (n < 15 && ((p[n] >= '0' && p[n] <= '9') || p[n] == '.')) n++;
+	if (n) { memcpy(out, p, n); out[n] = 0; }
+}
 
 static const char *active_cfg(void) { return exists(CFG_UX0) ? CFG_UX0 : CFG_UR0; }
 
@@ -545,6 +584,9 @@ static void refresh_status(void)
 	char *t = read_text(S.cfg);
 	if (t) { S.cfg_line = cfg_plugin_in_main(t); free(t); }
 	S.first = exists(FIRST_DONE);
+	S.upd = exists(UPD_DONE) && exists(UPD_DB) && exists(UPD_PLUGIN);
+	strcpy(S.upd_ver, "?");
+	if (S.upd && (t = read_text(UPD_DONE)) != NULL) { find_version(t, "plugin=", S.upd_ver); free(t); }
 	if (wait_db_idle() == 0 && copy_verified(LIVE_DB, WORK_DB, NULL) == 0) {
 		S.db_ok = db_stats(WORK_DB, &S.st) == 0;
 		if (!S.db_ok) snprintf(S.db_err, sizeof(S.db_err), "%s", db_error());
@@ -592,7 +634,29 @@ static int first_backup(void)
 	char info[128];
 	snprintf(info, sizeof(info), "nestfolder installer %s first backup\nconfig_ur0=%d\nconfig_ux0=%d\n",
 	         APP_VERSION, ur0, ux0);
-	return write_all(FIRST_DONE, info, (int)strlen(info));
+	return write_mark(FIRST_DONE, info);
+}
+
+/* Guncellemeden hemen once: app.db, config'ler ve eski eklenti. */
+static int update_backup(void)
+{
+	sceIoMkdir(UPD_DIR, 0777);
+	sceIoRemove(UPD_DONE);
+	if (exists(UPD_DONE)) return -1;
+	sceIoRemove(UPD_UR0);
+	sceIoRemove(UPD_UX0);
+	int ur0 = exists(CFG_UR0), ux0 = exists(CFG_UX0);
+	if (wait_db_idle() != 0 || copy_verified(LIVE_DB, UPD_DB, NULL) < 0) return -1;
+	if (copy_verified(PLUGIN_DST, UPD_PLUGIN, NULL) < 0) return -1;
+	if (ur0 && copy_verified(CFG_UR0, UPD_UR0, NULL) < 0) return -1;
+	if (ux0 && copy_verified(CFG_UX0, UPD_UX0, NULL) < 0) return -1;
+	/* Calisan eklentinin surumu kendi logunun ilk satirinda yazar */
+	char ver[16] = "?", info[160];
+	char *t = read_text(PLUGIN_LOG);
+	if (t) { find_version(t, "[nest] nestfolder ", ver); free(t); }
+	snprintf(info, sizeof(info), "nestfolder installer %s backup before update\nplugin=%s\nconfig_ur0=%d\nconfig_ux0=%d\n",
+	         APP_VERSION, ver, ur0, ux0);
+	return write_mark(UPD_DONE, info);
 }
 
 /* ===================================================================
@@ -601,7 +665,8 @@ static int first_backup(void)
 typedef struct {
 	const char *db_src;      /* canli app.db'ye yazilacak dosya (NULL: yok) */
 	int db_check;            /* yazmadan once canli dosya degismemis olmali */
-	int copy_plugin;
+	const char *plugin_src;  /* PLUGIN_DST'ye kopyalanacak dosya (NULL: yok) */
+	int backup;              /* yazmadan once guncelleme yedegi al */
 	char *cfg_new[2];        /* [0] ur0, [1] ux0 icin yeni icerik */
 	int delete_plugin;
 	int nchanges;
@@ -626,18 +691,29 @@ static int plan_cfg(plan_t *p, int which, char *newtext, const char *oldtext)
 	return 0;
 }
 
+/* 0: tamam; -1: durdu, app.db degismedi; -2: app.db yazildiktan sonra durdu */
 static int execute_plan(plan_t *p)
 {
 	sceShellUtilLock(SCE_SHELL_UTIL_LOCK_TYPE_PS_BTN | SCE_SHELL_UTIL_LOCK_TYPE_POWEROFF_MENU);
 	int r = -1;
+	if (p->backup) {
+		LOG(TR("Backing up the current state...", "Şu anki durum yedekleniyor..."));
+		if (update_backup() < 0) {
+			LOGE(TR("Backup failed, so nothing was changed. Check free space on ux0:.",
+			        "Yedek alınamadı, bu yüzden hiçbir şey değiştirilmedi. ux0: boş alanını kontrol et."));
+			goto out;
+		}
+		LOGOK(TR("Backup: %s", "Yedek: %s"), UPD_DIR);
+	}
 	if (p->db_src) {
 		LOG(TR("Writing app.db...", "app.db yazılıyor..."));
 		if (commit_db(p->db_src, p->db_check) < 0) goto out;
 		LOGOK(TR("app.db written and verified.", "app.db yazıldı ve doğrulandı."));
+		r = -2;
 	}
-	if (p->copy_plugin) {
+	if (p->plugin_src) {
 		sceIoMkdir("ur0:tai", 0777);
-		if (replace_binary(PLUGIN_SRC, PLUGIN_DST) < 0) { LOGE(TR("Cannot copy plugin: %s", "Eklenti kopyalanamadı: %s"), PLUGIN_DST); goto out; }
+		if (replace_binary(p->plugin_src, PLUGIN_DST) < 0) { LOGE(TR("Cannot copy plugin: %s", "Eklenti kopyalanamadı: %s"), PLUGIN_DST); goto out; }
 		LOGOK(TR("Plugin copied: %s", "Eklenti kopyalandı: %s"), PLUGIN_DST);
 	}
 	for (int i = 0; i < 2; i++) {
@@ -699,7 +775,21 @@ static void finish(plan_t *p, int failed)
 	} else if (p->nchanges == 0) {
 		LOGOK(TR("No changes needed; no restart.", "Değişiklik gerekmiyor; yeniden başlatma yok."));
 	} else if (countdown()) {
-		if (execute_plan(p) == 0) { plan_free(p); reboot_now(); }
+		int r = execute_plan(p);
+		if (r == -2) {
+			/* Shell bellekteki eski duzenle calisiyor: yeni app.db'nin ustune
+			 * yazmadan yeniden baslat */
+			LOGE(TR("Not everything could be written. app.db did change, so the Vita must restart. "
+			        "Afterwards open this app and run the operation again.",
+			        "Her şey yazılamadı. app.db değiştiği için Vita yeniden başlatılmalı. "
+			        "Sonra bu uygulamayı açıp işlemi tekrar çalıştır."));
+			char h[64];
+			snprintf(h, sizeof(h), TR("%s / %s: restart", "%s / %s: yeniden başlat"), K_OK, K_BACK);
+			draw_help(h);
+			sceShellUtilLock(SCE_SHELL_UTIL_LOCK_TYPE_PS_BTN | SCE_SHELL_UTIL_LOCK_TYPE_POWEROFF_MENU);
+			wait_buttons(BTN_OK | BTN_BACK);
+		}
+		if (r != -1) { plan_free(p); reboot_now(); }
 		LOGE(TR("Operation stopped halfway; the Vita was not restarted.", "İşlem yarıda kaldı; Vita yeniden başlatılmadı."));
 	}
 	plan_free(p);
@@ -712,6 +802,29 @@ static void finish(plan_t *p, int failed)
 /* ===================================================================
  *  Islemler
  * =================================================================== */
+
+/* Calisma kopyasindaki bozuk dizinleri onar; onarildiysa plana ekle.
+ * Onarilamazsa kopya tazelenir ve devam edilir: yazma gerekirse islemlerin
+ * kendi butunluk kontrolu yine durdurur. */
+static int prepare_repair(plan_t *p)
+{
+	int n = 0;
+	if (db_repair_indexes(WORK_DB, &n, db_log) < 0) {
+		LOGW(TR("app.db check: %s", "app.db kontrolü: %s"), db_error());
+		if (copy_file(ORIG_DB, WORK_DB) < 0) {
+			LOGE(TR("Cannot create the working copy.", "Çalışma kopyası oluşturulamadı."));
+			return -1;
+		}
+		return 0;
+	}
+	if (n) {
+		LOGOK(TR("%d damaged index(es) in app.db repaired.", "app.db'deki %d bozuk dizin onarıldı."), n);
+		p->db_src = WORK_DB;
+		p->db_check = 1;
+		p->nchanges++;
+	}
+	return 0;
+}
 
 /* titleId'leri calisma kopyasinda ver; plana ekle. Donus <0: hata */
 static int prepare_titleids(plan_t *p)
@@ -745,7 +858,8 @@ static void op_install(void)
 	} else {
 		LOG(exists(PLUGIN_DST) ? TR("Plugin will be updated to %s.", "Eklenti %s sürümüne güncellenecek.")
 		                       : TR("Plugin %s will be installed.", "Eklenti %s kurulacak."), PLUGIN_VERSION);
-		p.copy_plugin = 1;
+		p.plugin_src = PLUGIN_SRC;
+		p.backup = exists(PLUGIN_DST);
 		p.nchanges++;
 	}
 
@@ -756,7 +870,7 @@ static void op_install(void)
 	char *t = read_text(cfg_paths[ai]);
 	if (!t && exists(cfg_paths[ai])) { LOGE(TR("Cannot read %s.", "%s okunamadı."), cfg_paths[ai]); finish(&p, 1); return; }
 	if (!t) LOGW(TR("%s does not exist, it will be created.", "%s yok, yeni oluşturulacak."), cfg_paths[ai]);
-	if (plan_cfg(&p, ai, cfg_add_plugin(t ? t : ""), t) < 0) { free(t); finish(&p, 1); return; }
+	if (!(t && cfg_plugin_in_main(t)) && plan_cfg(&p, ai, cfg_add_plugin(t ? t : ""), t) < 0) { free(t); finish(&p, 1); return; }
 	LOG(p.cfg_new[ai] ? TR("%s: line will be added under *main.", "%s: *main altına satır eklenecek.")
 	                  : TR("%s: line already present.", "%s: satır zaten var."), cfg_paths[ai]);
 	free(t);
@@ -768,7 +882,7 @@ static void op_install(void)
 	free(o);
 
 	LOG(TR("Checking old folders...", "Eski klasörler kontrol ediliyor..."));
-	if (snapshot_live() < 0 || prepare_titleids(&p) < 0) { finish(&p, 1); return; }
+	if (snapshot_live() < 0 || prepare_repair(&p) < 0 || prepare_titleids(&p) < 0) { finish(&p, 1); return; }
 	finish(&p, 0);
 }
 
@@ -777,7 +891,7 @@ static void op_titleids(void)
 	plan_t p;
 	memset(&p, 0, sizeof(p));
 	op_screen(TR("Give titleIds to old folders", "Eski klasörlere titleId ver"));
-	finish(&p, snapshot_live() < 0 || prepare_titleids(&p) < 0);
+	finish(&p, snapshot_live() < 0 || prepare_repair(&p) < 0 || prepare_titleids(&p) < 0);
 }
 
 static void op_uninstall(void)
@@ -786,7 +900,7 @@ static void op_uninstall(void)
 	memset(&p, 0, sizeof(p));
 	op_screen(TR("Uninstall", "Kaldır"));
 
-	if (snapshot_live() < 0) { finish(&p, 1); return; }
+	if (snapshot_live() < 0 || prepare_repair(&p) < 0) { finish(&p, 1); return; }
 	int moved = 0, r = db_unnest_all(WORK_DB, &moved, db_log);
 	if (r == -2) { LOGE("%s", db_error()); LOGE(TR("Uninstall not done.", "Kaldırma yapılmadı.")); finish(&p, 1); return; }
 	if (r < 0) { LOGE(TR("Cannot move nested folders out: %s", "İç klasörler çıkarılamadı: %s"), db_error()); finish(&p, 1); return; }
@@ -828,6 +942,166 @@ static void op_uninstall(void)
 	finish(&p, 0);
 }
 
+/* Yalnizca eklenti dosyasi; duzene ve config'e dokunulmaz */
+static void op_previous(void)
+{
+	plan_t p;
+	fsum_t a, b;
+	memset(&p, 0, sizeof(p));
+	op_screen(TR("Go back to the previous version", "Önceki sürüme dön"));
+	if (!S.upd) { LOGE(TR("No backup from an update (%s).", "Güncelleme yedeği yok (%s)."), UPD_DIR); finish(&p, 1); return; }
+	if (file_sum(UPD_PLUGIN, &a) < 0) { LOGE(TR("Cannot read %s.", "%s okunamadı."), UPD_PLUGIN); finish(&p, 1); return; }
+	if (exists(PLUGIN_DST) && file_sum(PLUGIN_DST, &b) == 0 && sum_eq(&a, &b)) {
+		LOG(TR("The previous version is already installed.", "Önceki sürüm zaten kurulu."));
+	} else {
+		LOG(TR("Plugin will go back to version %s.", "Eklenti %s sürümüne dönecek."), S.upd_ver);
+		p.plugin_src = UPD_PLUGIN;
+		p.nchanges++;
+	}
+	finish(&p, 0);
+}
+
+/* Son guncellemeden onceki app.db. config.txt'ye dokunulmaz. */
+static void op_restore_update(void)
+{
+	plan_t p;
+	fsum_t a;
+	db_stats_t st;
+	memset(&p, 0, sizeof(p));
+	op_screen(TR("Restore layout from before the update", "Güncelleme öncesi düzene dön"));
+	if (!S.upd) { LOGE(TR("No backup from an update (%s).", "Güncelleme yedeği yok (%s)."), UPD_DIR); finish(&p, 1); return; }
+	if (snapshot_live() < 0) { finish(&p, 1); return; }
+	if (copy_verified(UPD_DB, WORK_DB, &a) < 0 || db_stats(WORK_DB, &st) < 0) {
+		LOGE(TR("Cannot read the backup: %s", "Yedek okunamadı: %s"), UPD_DB);
+		finish(&p, 1);
+		return;
+	}
+	if (st.nested && !(S.plugin && S.cfg_line)) {
+		LOGE(TR("This layout has nested folders, but the plugin is not installed: touching them "
+		        "would freeze the home screen. Choose Install / update first.",
+		        "Bu düzende iç klasör var ama eklenti kurulu değil: dokunmak ana ekranı kilitler. "
+		        "Önce Kur / güncelle'yi seç."));
+		finish(&p, 1);
+		return;
+	}
+	if (sum_eq(&a, &orig_sum)) {
+		LOG(TR("app.db is the same as the backup.", "app.db yedekle aynı."));
+	} else {
+		p.db_src = UPD_DB;
+		p.db_check = 1;
+		p.nchanges++;
+		LOG(TR("app.db will be restored from %s.", "app.db şuradan geri yüklenecek: %s"), UPD_DB);
+	}
+	finish(&p, 0);
+}
+
+/* ===================================================================
+ *  Kayitli duzenler
+ * =================================================================== */
+typedef struct { int used; char when[24]; int apps, folders; } layout_t;
+static layout_t LAY[LAY_N];
+
+static void lay_path(char *b, int n, int i, const char *file)
+{
+	snprintf(b, n, LAY_DIR "/%d%s%s", i + 1, *file ? "/" : "", file);
+}
+static void lay_load(int i)
+{
+	char p[96], q[96], *t;
+	layout_t *l = &LAY[i];
+	memset(l, 0, sizeof(*l));
+	lay_path(p, sizeof(p), i, "info.txt");
+	lay_path(q, sizeof(q), i, "app.db");
+	if (!exists(p) || !exists(q) || !(t = read_text(p))) return;
+	const char *w = strstr(t, "when="), *a = strstr(t, "apps="), *f = strstr(t, "folders=");
+	if (w && a && f) {
+		int n = 0;
+		for (w += 5; n < 23 && w[n] && w[n] != '\n' && w[n] != '\r'; n++) l->when[n] = w[n];
+		l->apps = atoi(a + 5);
+		l->folders = atoi(f + 8);
+		l->used = 1;
+	}
+	free(t);
+}
+
+static void wait_back(void)
+{
+	char help[64];
+	snprintf(help, sizeof(help), TR("%s / %s: back", "%s / %s: geri"), K_OK, K_BACK);
+	draw_help(help);
+	wait_buttons(BTN_OK | BTN_BACK);
+}
+
+/* Yalnizca kopya alir: Vita'nin hicbir dosyasi degismez, yeniden baslatilmaz */
+static void op_layout_save(int i)
+{
+	char db[96], info[96], text[160];
+	db_stats_t st;
+	SceDateTime d;
+	op_screen(TR("Save layout", "Düzeni kaydet"));
+	lay_path(db, sizeof(db), i, "");
+	sceIoMkdir(LAY_DIR, 0777);
+	sceIoMkdir(db, 0777);
+	lay_path(db, sizeof(db), i, "app.db");
+	lay_path(info, sizeof(info), i, "info.txt");
+	/* Once calisma kopyasi: okunamayan bir app.db eski kaydin yerine gecmesin */
+	int apps = -1;
+	if (snapshot_live() < 0 || db_stats(WORK_DB, &st) < 0 || (apps = db_app_count(WORK_DB)) < 0) {
+		LOGE(TR("Cannot read app.db; the slot was not changed.", "app.db okunamadı; yuva değişmedi."));
+		wait_back();
+		return;
+	}
+	sceIoRemove(info);
+	memset(&d, 0, sizeof(d));
+	sceRtcGetCurrentClockLocalTime(&d);
+	snprintf(text, sizeof(text), "when=%04d-%02d-%02d %02d:%02d\napps=%d\nfolders=%d\n",
+	         d.year, d.month, d.day, d.hour, d.minute, apps, st.folders);
+	if (exists(info) || copy_verified(WORK_DB, db, NULL) < 0 || write_all(info, text, (int)strlen(text)) < 0) {
+		sceIoRemove(info);
+		LOGE(TR("Could not save. Check free space on ux0:. This slot is now empty.",
+		        "Kaydedilemedi. ux0: boş alanını kontrol et. Bu yuva artık boş."));
+		wait_back();
+		return;
+	}
+	LOGOK(TR("Layout saved to slot %d (%d apps, %d folders).", "Düzen %d. yuvaya kaydedildi (%d uygulama, %d klasör)."),
+	      i + 1, apps, st.folders);
+	wait_back();
+}
+
+static void op_layout_restore(int i)
+{
+	static char db[96];     /* plan dosya yolunu tutar */
+	plan_t p;
+	fsum_t a;
+	db_stats_t st;
+	memset(&p, 0, sizeof(p));
+	op_screen(TR("Restore saved layout", "Kayıtlı düzeni geri yükle"));
+	lay_path(db, sizeof(db), i, "app.db");
+	if (snapshot_live() < 0) { finish(&p, 1); return; }
+	if (copy_verified(db, WORK_DB, &a) < 0 || db_stats(WORK_DB, &st) < 0) {
+		LOGE(TR("Cannot read the saved layout: %s", "Kayıtlı düzen okunamadı: %s"), db);
+		finish(&p, 1);
+		return;
+	}
+	if (st.nested && !(S.plugin && S.cfg_line)) {
+		LOGE(TR("This layout has nested folders, but the plugin is not installed: touching them "
+		        "would freeze the home screen. Choose Install / update first.",
+		        "Bu düzende iç klasör var ama eklenti kurulu değil: dokunmak ana ekranı kilitler. "
+		        "Önce Kur / güncelle'yi seç."));
+		finish(&p, 1);
+		return;
+	}
+	if (sum_eq(&a, &orig_sum)) {
+		LOG(TR("app.db is the same as the saved layout.", "app.db kayıtlı düzenle aynı."));
+	} else {
+		p.db_src = db;
+		p.db_check = 1;
+		p.nchanges++;
+		LOG(TR("app.db will be restored from slot %d.", "app.db, %d. yuvadan geri yüklenecek."), i + 1);
+	}
+	finish(&p, 0);
+}
+
 static void op_restore(void)
 {
 	plan_t p;
@@ -843,7 +1117,28 @@ static void op_restore(void)
 	/* Geri yukleme basarisiz olursa donulecek kopya */
 	if (snapshot_live() < 0) { finish(&p, 1); return; }
 	fsum_t a;
-	if (file_sum(FIRST_DB, &a) == 0 && !sum_eq(&a, &orig_sum)) {
+	db_stats_t st;
+	if (copy_verified(FIRST_DB, WORK_DB, &a) < 0 || db_stats(WORK_DB, &st) < 0) {
+		LOGE(TR("Cannot read the backup: %s", "Yedek okunamadı: %s"), FIRST_DB);
+		finish(&p, 1);
+		return;
+	}
+	if (st.nested) {
+		/* Yedekteki config ile acilacak: eklenti orada yuklenmiyorsa ya da
+		 * dosyasi yoksa ic klasorler ana ekrani kilitler */
+		char *c = read_text(had_ux0 ? FIRST_UX0 : FIRST_UR0);
+		int loads = c && cfg_plugin_in_main(c) && exists(PLUGIN_DST) && (had_ux0 || !exists(CFG_UX0));
+		free(c);
+		if (!loads) {
+			LOGE(TR("The first backup has nested folders, but the plugin would not be loaded with it: "
+			        "touching them would freeze the home screen. Nothing was changed.",
+			        "İlk yedekte iç klasör var ama onunla eklenti yüklenmeyecek: dokunmak ana ekranı "
+			        "kilitler. Hiçbir şey değiştirilmedi."));
+			finish(&p, 1);
+			return;
+		}
+	}
+	if (!sum_eq(&a, &orig_sum)) {
 		p.db_src = FIRST_DB;
 		p.db_check = 0;
 		p.nchanges++;
@@ -911,6 +1206,15 @@ static void confirm_restart_note(void)
 	       "sayımda %s ile hâlâ iptal edebilirsin."), COUNTDOWN_SEC, K_BACK);
 }
 
+static void confirm_bad_index(void)
+{
+	if (S.db_ok && S.st.bad_index)
+		LOG(TR("• %d damaged index(es) in app.db will be rebuilt. Your apps, folders and "
+		       "their order do not change.",
+		       "• app.db'deki %d bozuk dizin yeniden kurulacak. Uygulamaların, klasörlerin ve "
+		       "sıralaman değişmez."), S.st.bad_index);
+}
+
 static int confirm_install(void)
 {
 	confirm_begin(TR("Install / update", "Kur / güncelle"));
@@ -938,9 +1242,15 @@ static int confirm_install(void)
 		       "• titleId'si boş %d klasöre FLDRnnnnn biçiminde titleId verilecek; bunların "
 		       "%d tanesi şu an görünmeyen iç klasör, yeniden görünecek."),
 		    S.st.no_tid, S.st.nested_no_tid);
-	else
+	else if (S.db_ok && !S.st.bad_index)
 		LOG(TR("• No folder without a titleId; app.db is not changed.",
 		       "• titleId'si boş klasör yok; app.db değişmez."));
+	confirm_bad_index();
+	if (S.plugin == 2)
+		LOG(TR("• The current app.db, config.txt and plugin are saved to %s first "
+		       "(replaces the previous update backup).",
+		       "• Önce şu anki app.db, config.txt ve eklenti %s içine yedeklenir "
+		       "(önceki güncelleme yedeğinin yerine)."), UPD_DIR);
 	confirm_restart_note();
 	LOG(TR("• The first backup (%s) is not changed.", "• İlk yedek (%s) değiştirilmez."), FIRST_DIR);
 	return confirm_end();
@@ -959,12 +1269,13 @@ static int confirm_titleids(void)
 			    S.st.nested_no_tid);
 		LOG(TR("• Without a titleId a folder cannot be put into another folder; after this it can.",
 		       "• titleId'si olmayan klasör başka bir klasöre konamaz; bundan sonra konabilir."));
-	} else {
+	} else if (S.db_ok && !S.st.bad_index) {
 		LOG(TR("• No folder without a titleId was found; most likely nothing changes and "
 		       "there is no restart.",
 		       "• titleId'si boş klasör bulunamadı; büyük ihtimalle hiçbir şey değişmez ve "
 		       "yeniden başlatma olmaz."));
 	}
+	confirm_bad_index();
 	LOG(TR("• Folder positions, names and contents are not touched; only the titleId "
 	       "field in app.db changes. Plugin and config.txt are not changed.",
 	       "• Klasörlerin yerine, adına ve içeriğine dokunulmaz; yalnızca app.db'deki "
@@ -1000,6 +1311,7 @@ static int confirm_uninstall(void)
 		       "• Eklentinin %d klasöre verdiği titleId'ler (FLDRnnnnn) temizlenecek; normal "
 		       "Vita'daki gibi boş kalır. Tekrar kurarsan Kur / güncelle yeniden verir."),
 		    S.st.our_tid);
+	confirm_bad_index();
 	LOG(TR("• The nestfolder line is removed from config.txt and %s is deleted.",
 	       "• config.txt içindeki nestfolder satırı silinecek, %s silinecek."), PLUGIN_DST);
 	LOG(TR("• Backups and logs (%s) are kept.", "• Yedekler ve loglar (%s) silinmez."), DATA_DIR);
@@ -1009,6 +1321,131 @@ static int confirm_uninstall(void)
 	       "Kur / güncelle'yi seç."));
 	confirm_restart_note();
 	return confirm_end();
+}
+
+static int confirm_previous(void)
+{
+	confirm_begin(TR("Go back to the previous version", "Önceki sürüme dön"));
+	if (!S.upd) {
+		LOG(TR("• There is no update backup yet. One is saved every time you update the plugin.",
+		       "• Henüz güncelleme yedeği yok. Eklentiyi her güncellediğinde bir tane alınır."));
+		return confirm_end();
+	}
+	LOGW(TR("If you confirm, the following will be done:", "Onaylarsan şunlar yapılacak:"));
+	LOG(TR("• %s goes back to the version from before the last update (%s).",
+	       "• %s, son güncellemeden önceki sürüme (%s) dönecek."), PLUGIN_DST, S.upd_ver);
+	LOG(TR("• app.db and config.txt are not changed: your folders stay as they are now.",
+	       "• app.db ve config.txt değişmez: klasörlerin şu anki haliyle kalır."));
+	LOG(TR("• To update again later, choose Install / update.",
+	       "• Sonra yeniden güncellemek için Kur / güncelle'yi seç."));
+	confirm_restart_note();
+	return confirm_end();
+}
+
+static int confirm_restore_update(void)
+{
+	confirm_begin(TR("Restore layout from before the update", "Güncelleme öncesi düzene dön"));
+	if (!S.upd) {
+		LOG(TR("• There is no update backup yet. One is saved every time you update the plugin.",
+		       "• Henüz güncelleme yedeği yok. Eklentiyi her güncellediğinde bir tane alınır."));
+		return confirm_end();
+	}
+	LOGE(TR("Warning: the home screen goes back to its state before the last update.",
+	        "Dikkat: ana ekran son güncellemeden önceki haline döner."));
+	LOG(TR("• app.db is replaced with %s. Every home screen change made after "
+	       "that update (folders, order, names) is lost.",
+	       "• app.db, %s ile değiştirilecek. O güncellemeden sonra ana ekranda yapılan "
+	       "tüm değişiklikler (klasörler, sıralama, adlar) kaybolur."), UPD_DB);
+	LOG(TR("• Bubbles of apps installed after the update may disappear from the "
+	       "home screen; the apps themselves are not deleted.",
+	       "• Güncellemeden sonra kurulan uygulamaların balonları ana ekrandan kaybolabilir; "
+	       "uygulamaların kendisi silinmez."));
+	LOG(TR("• The plugin and config.txt are not changed.", "• Eklenti ve config.txt değişmez."));
+	LOG(TR("• The current app.db is kept as %s.", "• Şu anki app.db, %s olarak saklanır."), ORIG_DB);
+	confirm_restart_note();
+	return confirm_end();
+}
+
+static int confirm_layout_save(int i)
+{
+	confirm_begin(TR("Save layout", "Düzeni kaydet"));
+	LOG(TR("• The current home screen (pages, folders, order) is saved to slot %d.",
+	       "• Ana ekranın şu anki hali (sayfalar, klasörler, sıralama) %d. yuvaya kaydedilecek."), i + 1);
+	if (LAY[i].used)
+		LOGW(TR("• The layout from %s in this slot is replaced.", "• Bu yuvadaki %s tarihli düzenin üzerine yazılacak."), LAY[i].when);
+	LOG(TR("• Nothing on the home screen changes and the Vita does not restart.",
+	       "• Ana ekranda hiçbir şey değişmez, Vita yeniden başlamaz."));
+	return confirm_end();
+}
+
+static int confirm_layout_restore(int i)
+{
+	char db[96];
+	lay_path(db, sizeof(db), i, "app.db");
+	confirm_begin(TR("Restore saved layout", "Kayıtlı düzeni geri yükle"));
+	int lost = db_missing_apps(WORK_DB, db), ghost = db_missing_apps(db, WORK_DB);
+	LOGE(TR("Warning: the home screen goes back to its state on %s.",
+	        "Dikkat: ana ekran %s tarihindeki haline döner."), LAY[i].when);
+	LOG(TR("• Every home screen change made after that (folders, order, names) is lost.",
+	       "• O tarihten sonra ana ekranda yapılan tüm değişiklikler (klasörler, sıralama, adlar) kaybolur."));
+	if (lost < 0 || ghost < 0)
+		LOGW(TR("• The app lists could not be compared: %s", "• Uygulama listeleri karşılaştırılamadı: %s"), db_error());
+	if (lost > 0)
+		LOGW(TR("• %d app(s) installed since then will lose their bubble. The apps are not deleted: "
+		        "Refresh LiveArea in VitaShell can bring homebrew bubbles back.",
+		        "• O tarihten sonra kurulan %d uygulamanın balonu kaybolacak. Uygulamalar silinmez: "
+		        "VitaShell'deki Refresh LiveArea, homebrew balonlarını geri getirebilir."), lost);
+	if (ghost > 0)
+		LOGW(TR("• %d app(s) in the saved layout are no longer installed; their bubbles will not open.",
+		        "• Kayıtlı düzendeki %d uygulama artık kurulu değil; balonları açılmaz."), ghost);
+	LOG(TR("• The plugin and config.txt are not changed.", "• Eklenti ve config.txt değişmez."));
+	LOG(TR("• The current app.db is kept as %s.", "• Şu anki app.db, %s olarak saklanır."), ORIG_DB);
+	confirm_restart_note();
+	return confirm_end();
+}
+
+/* Yuva listesi: OK = geri yukle (bossa kaydet), kare = kaydet, geri = menu */
+static void layouts_screen(void)
+{
+	int sel = 0;
+	char buf[128];
+	for (;;) {
+		for (int i = 0; i < LAY_N; i++) lay_load(i);
+		fill_rect(0, 0, SCR_W, SCR_H, C_BG);
+		draw_title(NULL);
+		btn_prev = buttons_now();
+		uint32_t p = 0;
+		while (!(p & (BTN_OK | BTN_BACK | SCE_CTRL_SQUARE))) {
+			draw_line(2, TR("Saved layouts", "Kayıtlı düzenler"), C_WARN, C_BG);
+			draw_line(3, TR("Keep up to 5 copies of your home screen and switch between them.",
+			                "Ana ekranının en fazla 5 kopyasını sakla, istediğine dön."), C_DIM, C_BG);
+			for (int i = 0; i < LAY_N; i++) {
+				uint32_t bg = i == sel ? C_SEL_BG : C_BG;
+				clear_row(6 + i, bg);
+				if (LAY[i].used)
+					snprintf(buf, sizeof(buf), TR("%s %d.  %s   %d apps, %d folders", "%s %d.  %s   %d uygulama, %d klasör"),
+					         i == sel ? "→" : " ", i + 1, LAY[i].when, LAY[i].apps, LAY[i].folders);
+				else
+					snprintf(buf, sizeof(buf), TR("%s %d.  empty", "%s %d.  boş"), i == sel ? "→" : " ", i + 1);
+				draw_text(2, 6 + i, buf, i == sel ? C_WHITE : LAY[i].used ? C_TEXT : C_DIM, bg);
+			}
+			if (LAY[sel].used)
+				snprintf(buf, sizeof(buf), TR("%s: restore   Square: save here   %s: back",
+				                              "%s: geri yükle   Kare: buraya kaydet   %s: geri"), K_OK, K_BACK);
+			else
+				snprintf(buf, sizeof(buf), TR("%s: save here   %s: back", "%s: buraya kaydet   %s: geri"), K_OK, K_BACK);
+			draw_help(buf);
+			p = wait_buttons(SCE_CTRL_UP | SCE_CTRL_DOWN | BTN_OK | BTN_BACK | SCE_CTRL_SQUARE);
+			if (p & SCE_CTRL_UP) sel = (sel + LAY_N - 1) % LAY_N;
+			else if (p & SCE_CTRL_DOWN) sel = (sel + 1) % LAY_N;
+		}
+		if (p & BTN_BACK) return;
+		if ((p & BTN_OK) && LAY[sel].used) {
+			if (confirm_layout_restore(sel)) { op_layout_restore(sel); return; }
+		} else if (confirm_layout_save(sel)) {
+			op_layout_save(sel);
+		}
+	}
 }
 
 static int confirm_restore(void)
@@ -1044,8 +1481,8 @@ static int confirm_exit(void)
 /* ===================================================================
  *  Menu
  * =================================================================== */
-#define MENU_N 5
-#define MENU_TOP 10
+#define MENU_N 8
+#define MENU_TOP 11
 
 static const char *menu_item(int i)
 {
@@ -1053,7 +1490,10 @@ static const char *menu_item(int i)
 	case 0: return TR("Install / update", "Kur / güncelle");
 	case 1: return TR("Give titleIds to old folders", "Eski klasörlere titleId ver");
 	case 2: return TR("Uninstall", "Kaldır");
-	case 3: return TR("Restore first backup", "İlk yedeğe dön");
+	case 3: return TR("Go back to the previous version", "Önceki sürüme dön");
+	case 4: return TR("Restore layout from before the update", "Güncelleme öncesi düzene dön");
+	case 5: return TR("Saved layouts", "Kayıtlı düzenler");
+	case 6: return TR("Restore first backup", "İlk yedeğe dön");
 	default: return TR("Exit", "Çıkış");
 	}
 }
@@ -1082,6 +1522,14 @@ static void draw_menu(int sel)
 			                              "           %d iç klasör titleId'siz olduğu için görünmüyor"),
 			         S.st.nested_no_tid);
 			draw_line(5, buf, C_WARN, C_BG);
+		} else if (S.st.bad_index) {
+			draw_line(5, TR("              damaged index in app.db (Install / update repairs it)",
+			                "           app.db'de bozuk dizin var (Kur / güncelle onarır)"), C_WARN, C_BG);
+		} else if (S.st.deep) {
+			snprintf(buf, sizeof(buf), TR("              %d on a 3rd level: move the middle folder to home",
+			                              "           %d tanesi 3. seviyede: ortadaki klasörü ana ekrana taşı"),
+			         S.st.deep);
+			draw_line(5, buf, C_WARN, C_BG);
 		}
 	} else {
 		snprintf(buf, sizeof(buf), TR("app.db:       %s", "app.db:    %s"), S.db_err);
@@ -1089,7 +1537,12 @@ static void draw_menu(int sel)
 	}
 	snprintf(buf, sizeof(buf), TR("First backup: %s", "İlk yedek: %s"), S.first ? FIRST_DIR : TR("none", "yok"));
 	draw_line(6, buf, S.first ? C_TEXT : C_ERR, C_BG);
-	draw_line(7, TR("3.60+ retail/devkit/testkit. Restarts after each operation.",
+	if (S.upd)
+		snprintf(buf, sizeof(buf), TR("Last update:  version %s backed up", "Güncelleme: %s sürümü yedekte"), S.upd_ver);
+	else
+		snprintf(buf, sizeof(buf), "%s", TR("Last update:  no backup yet", "Güncelleme: henüz yedek yok"));
+	draw_line(7, buf, C_TEXT, C_BG);
+	draw_line(8, TR("3.60+ retail/devkit/testkit. Restarts after each operation.",
 	                "3.60+ retail/devkit/testkit. Her işlemden sonra yeniden başlar."), C_DIM, C_BG);
 
 	for (int i = 0; i < MENU_N; i++) {
@@ -1193,7 +1646,10 @@ int main(void)
 			case 0: if (confirm_install()) op_install(); break;
 			case 1: if (confirm_titleids()) op_titleids(); break;
 			case 2: if (confirm_uninstall()) op_uninstall(); break;
-			case 3: if (confirm_restore()) op_restore(); break;
+			case 3: if (confirm_previous()) op_previous(); break;
+			case 4: if (confirm_restore_update()) op_restore_update(); break;
+			case 5: layouts_screen(); break;
+			case 6: if (confirm_restore()) op_restore(); break;
 			default: if (confirm_exit()) sceKernelExitProcess(0); break;
 			}
 			refresh_status();

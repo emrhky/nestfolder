@@ -16,11 +16,17 @@ int main(int argc, char **argv) {
 	const char *c = argv[1];
 	if (!strcmp(c, "stats")) {
 		db_stats_t s; int r = db_stats(argv[2], &s);
-		printf("r=%d folders=%d no_tid=%d nested=%d nested_no_tid=%d free=%d our_tid=%d %s\n",
-		       r, s.folders, s.no_tid, s.nested, s.nested_no_tid, s.free_slots, s.our_tid, r ? db_error() : "");
+		printf("r=%d folders=%d no_tid=%d nested=%d nested_no_tid=%d free=%d our_tid=%d deep=%d %s\n",
+		       r, s.folders, s.no_tid, s.nested, s.nested_no_tid, s.free_slots, s.our_tid, s.deep, r ? db_error() : "");
 	} else if (!strcmp(c, "fix")) {
 		int n; int r = db_fix_titleids(argv[2], &n, lg);
 		printf("r=%d changed=%d %s\n", r, n, r ? db_error() : "");
+	} else if (!strcmp(c, "missing")) {
+		printf("apps=%d missing=%d\n", db_app_count(argv[2]), db_missing_apps(argv[2], argv[3]));
+	} else if (!strcmp(c, "repair")) {
+		int n; int r = db_repair_indexes(argv[2], &n, lg);
+		db_stats_t s; db_stats(argv[2], &s);
+		printf("r=%d repaired=%d bad=%d %s\n", r, n, s.bad_index, r ? db_error() : "");
 	} else if (!strcmp(c, "unnest")) {
 		int n; int r = db_unnest_all(argv[2], &n, lg);
 		printf("r=%d moved=%d %s\n", r, n, r ? db_error() : "");

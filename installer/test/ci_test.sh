@@ -40,6 +40,48 @@ cp "$T/c.db" "$T/c0.db"
 check "unnest (dolu menu)" "r=-2 moved=0" "$T/test_main" unnest "$T/c.db"
 if cmp -s "$T/c.db" "$T/c0.db"; then echo "ok    dolu menu: dosya degismedi"; else echo "FAIL  dolu menu: dosya degisti"; fail=1; fi
 
+# --- bozuk dizin (tema araclarinin biraktigi "missing from index")
+python3 make_db.py "$T/i.db" badidx
+check "bozuk dizin: eski hata"   "missing from index idx_theme_time" "$T/test_main" fix "$T/i.db"
+python3 make_db.py "$T/i2.db" badidx
+python3 - "$T/i2.db" > "$T/before.txt" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for t in ("tbl_appinfo_icon", "tbl_appinfo_page", "tbl_appinfo", "tbl_theme"):
+    for r in db.execute("SELECT * FROM %s NOT INDEXED" % t): print(t, r)
+PY
+check "bozuk dizin: onarim"      "r=0 repaired=1 bad=0" "$T/test_main" repair "$T/i2.db"
+check "bozuk dizin: tekrar"      "r=0 repaired=0 bad=0" "$T/test_main" repair "$T/i2.db"
+python3 - "$T/i2.db" > "$T/after.txt" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for t in ("tbl_appinfo_icon", "tbl_appinfo_page", "tbl_appinfo", "tbl_theme"):
+    for r in db.execute("SELECT * FROM %s NOT INDEXED" % t): print(t, r)
+PY
+if cmp -s "$T/before.txt" "$T/after.txt" && [ -s "$T/before.txt" ]; then echo "ok    onarim tablolari degistirmedi"; else echo "FAIL  onarim tablolari degistirdi"; fail=1; fi
+check "onarimdan sonra titleId"  "r=0 changed=2" "$T/test_main" fix "$T/i2.db"
+python3 make_db.py "$T/d.db" dupidx
+check "onarilamaz dizin"         "r=-1 repaired=0" "$T/test_main" repair "$T/d.db"
+python3 make_db.py "$T/s.db"
+cp "$T/s.db" "$T/s0.db"
+check "saglam db: onarim yok"    "r=0 repaired=0 bad=0" "$T/test_main" repair "$T/s.db"
+if cmp -s "$T/s.db" "$T/s0.db"; then echo "ok    saglam db: dosya degismedi"; else echo "FAIL  saglam db: dosya degisti"; fail=1; fi
+
+# --- duzen karsilastirma
+python3 make_db.py "$T/l1.db"
+python3 make_db.py "$T/l2.db" full
+check "duzen: eksik uygulama yok" "apps=4 missing=0"   "$T/test_main" missing "$T/l1.db" "$T/l2.db"
+check "duzen: yeni uygulamalar"   "apps=20 missing=16" "$T/test_main" missing "$T/l2.db" "$T/l1.db"
+echo bozuk > "$T/l3.db"
+check "duzen: bozuk kayit"        "missing=-1"         "$T/test_main" missing "$T/l1.db" "$T/l3.db"
+
+# --- 3. seviye
+check "3. seviye yok"    "deep=0"         "$T/test_main" stats "$T/s.db"
+python3 make_db.py "$T/deep.db" deep
+check "3. seviye sayimi" "nested=3 nested_no_tid=1 free=16 our_tid=3 deep=1" "$T/test_main" stats "$T/deep.db"
+check "3. seviye: hepsi cikar" "r=0 moved=3" "$T/test_main" unnest "$T/deep.db"
+check "3. seviye: cikinca yok" "nested=0"    "$T/test_main" stats "$T/deep.db"
+
 # --- gecersiz dosya
 echo "x" > "$T/bad.db"
 check "gecersiz app.db"  "r=-1"           "$T/test_main" stats "$T/bad.db"

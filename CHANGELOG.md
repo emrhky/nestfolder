@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.1.0
+
+**New**
+
+- Works together with livearea_nolimits.
+- Create a folder inside a folder: select an app in edit mode and choose
+  "Create Folder", just like on the home screen.
+- Drag an app out of an inner folder and it stays in the outer folder. To take it
+  to the home screen, drag it out once more. If the outer folder is full, it goes
+  to the home screen.
+- Installer: "Saved layouts" keeps up to 5 copies of your home screen.
+- Installer: every update first backs up `app.db`, `config.txt` and the old plugin.
+  You can go back to the previous version or to the layout from before the update.
+
+**Fixed**
+
+- A folder that contains a folder can no longer be put into another folder. That
+  made a third level that would not open. If you have one, drag the middle folder
+  back to the home screen.
+- An app dropped onto an inner folder shows up in its icon right away.
+- An inner folder is removed when its last app is dragged out.
+- Installer: repairs damaged indexes in `app.db` ("missing from index
+  idx_theme_time") instead of stopping.
+- Installer: `config.txt` is left untouched when the plugin line is already there.
+- Installer: safer when a step fails halfway or when restoring the first backup.
+
+**Notes**
+
+- Tested on a real Vita on 3.65, together with livearea_nolimits. The new dragging
+  and "Create Folder" features turn themselves off if the Shell code is different
+  on your firmware. If you use another firmware, please report how it went and
+  attach `ux0:data/nestfolder/log.txt`.
+- To turn them off yourself, create an empty file named `nodragout` or
+  `nonewfolder` in `ux0:data/nestfolder/` and restart.
+
 ## 1.0.3
 
 - Added support for retail firmware 3.60 through 3.74.

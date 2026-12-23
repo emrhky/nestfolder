@@ -109,6 +109,72 @@ static int integrity_ok(sqlite3 *db)
 	return ok;
 }
 
+/* "... missing from index X" / "wrong # of entries in index X" -> X.
+ * Baska her hata (sayfa, satir, benzersizlik) NULL: onarilmaz. */
+static const char *bad_index_name(const char *msg)
+{
+	static const char *const pat[] = {" missing from index ", "wrong # of entries in index "};
+	if (strncmp(msg, "row", 3) == 0) {
+		const char *p = strstr(msg, pat[0]);
+		if (p && !strchr(msg, '\n')) return p + strlen(pat[0]);
+	}
+	if (strncmp(msg, pat[1], strlen(pat[1])) == 0 && !strchr(msg, '\n')) return msg + strlen(pat[1]);
+	return NULL;
+}
+
+#define MAX_BAD_IDX 16
+#define IDX_NAME    96
+
+/* 0: saglam; 1: yalnizca dizin hatalari (adlar names'te); -1: baska hata */
+static int check_indexes(sqlite3 *db, char (*names)[IDX_NAME], int *n)
+{
+	sqlite3_stmt *st;
+	int r = -1, rows = 0, rc;
+	*n = 0;
+	if (sqlite3_prepare_v2(db, "PRAGMA integrity_check(1000)", -1, &st, NULL) != SQLITE_OK) return -1;
+	while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+		const char *t = (const char *)sqlite3_column_text(st, 0);
+		if (!t) { r = -1; rows++; break; }
+		if (rows++ == 0 && strcmp(t, "ok") == 0) { r = 0; break; }
+		const char *name = bad_index_name(t);
+		if (!name || !*name || strlen(name) >= IDX_NAME || strchr(name, '"')) { r = -1; break; }
+		int k = 0;
+		while (k < *n && strcmp(names[k], name) != 0) k++;
+		if (k == *n) {
+			if (*n == MAX_BAD_IDX) { r = -1; break; }
+			strcpy(names[(*n)++], name);
+		}
+		r = 1;
+	}
+	if (rc != SQLITE_ROW && rc != SQLITE_DONE) r = -1;
+	sqlite3_finalize(st);
+	return rows ? r : -1;
+}
+
+int db_repair_indexes(const char *path, int *repaired, db_log_t log)
+{
+	char names[MAX_BAD_IDX][IDX_NAME];
+	int n = 0, ret = -1;
+	*repaired = 0;
+	sqlite3 *db = db_open(path);
+	if (!db) return -1;
+	int c = check_indexes(db, names, &n);
+	if (c == 0) { ret = 0; goto out; }
+	if (c < 0) { integrity_ok(db); goto out; }   /* mesaji hazirla */
+	for (int i = 0; i < n; i++) {
+		char sql[IDX_NAME + 16];
+		snprintf(sql, sizeof(sql), "REINDEX \"%.*s\"", IDX_NAME - 1, names[i]);
+		if (exec_sql(db, sql) < 0) goto out;
+		logf_(log, TR("  index %s rebuilt", "  %s dizini yeniden kuruldu"), names[i]);
+	}
+	if (!integrity_ok(db)) goto out;
+	*repaired = n;
+	ret = 0;
+out:
+	sqlite3_close(db);
+	return ret;
+}
+
 static int query_int(sqlite3 *db, const char *sql, int *out)
 {
 	sqlite3_stmt *st;
@@ -191,11 +257,57 @@ int db_stats(const char *path, db_stats_t *s)
 	               " AND pageId IN " FOLDER_PAGES, &s->nested_no_tid);
 	r |= query_int(db, "SELECT COUNT(*) FROM tbl_appinfo_icon WHERE icon0Type = 7 AND "
 	               "titleId GLOB 'FLDR[0-9][0-9][0-9][0-9][0-9]'", &s->our_tid);
+	r |= query_int(db, "SELECT COUNT(*) FROM tbl_appinfo_icon c JOIN tbl_appinfo_page p ON p.pageId = c.pageId "
+	               "WHERE c.icon0Type = 7 AND p.pageNo < 0 AND EXISTS (SELECT 1 FROM tbl_appinfo_icon f "
+	               "WHERE f.icon0Type = 7 AND CAST(f.reserved01 AS INTEGER) = p.pageNo AND f.pageId IN "
+	               FOLDER_PAGES ")", &s->deep);
 	mpage_t pg[MAX_PAGES]; int npg;
 	if (r == 0 && load_main_pages(db, pg, &npg) == 0) s->free_slots = count_free(pg, npg);
 	else r = -1;
+	char names[MAX_BAD_IDX][IDX_NAME]; int nbad;
+	s->bad_index = check_indexes(db, names, &nbad) == 1 ? nbad : 0;
 	sqlite3_close(db);
 	return r ? -1 : 0;
+}
+
+#define APPS "tbl_appinfo_icon WHERE icon0Type <> 7 AND titleId IS NOT NULL AND titleId <> ''"
+
+int db_app_count(const char *path)
+{
+	int n = -1;
+	sqlite3 *db = db_open(path);
+	if (!db) return -1;
+	if (query_int(db, "SELECT COUNT(*) FROM " APPS, &n) < 0) n = -1;
+	sqlite3_close(db);
+	return n;
+}
+
+int db_missing_apps(const char *a, const char *b)
+{
+	sqlite3 *da = db_open(a), *dbb = da ? db_open(b) : NULL;
+	sqlite3_stmt *sa = NULL, *sb = NULL;
+	int n = -1, rc = 0;
+	if (!da || !dbb) goto out;
+	if (sqlite3_prepare_v2(da, "SELECT DISTINCT titleId FROM " APPS, -1, &sa, NULL) != SQLITE_OK ||
+	    sqlite3_prepare_v2(dbb, "SELECT 1 FROM tbl_appinfo_icon WHERE titleId = ?", -1, &sb, NULL) != SQLITE_OK) {
+		set_err(TR("SQL error: %s", "SQL hatası: %s"), sqlite3_errmsg(sa ? dbb : da));
+		goto out;
+	}
+	n = 0;
+	while ((rc = sqlite3_step(sa)) == SQLITE_ROW) {
+		sqlite3_reset(sb);
+		sqlite3_bind_text(sb, 1, (const char *)sqlite3_column_text(sa, 0), -1, SQLITE_TRANSIENT);
+		int r = sqlite3_step(sb);
+		if (r == SQLITE_DONE) n++;
+		else if (r != SQLITE_ROW) { n = -1; break; }
+	}
+	if (n >= 0 && rc != SQLITE_DONE) n = -1;
+out:
+	if (sa) sqlite3_finalize(sa);
+	if (sb) sqlite3_finalize(sb);
+	if (dbb) sqlite3_close(dbb);
+	if (da) sqlite3_close(da);
+	return n;
 }
 
 /* ===================================================================

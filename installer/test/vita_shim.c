@@ -14,6 +14,7 @@
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/power.h>
+#include <psp2/rtc.h>
 #include <psp2/shellutil.h>
 #include <psp2/sqlite.h>
 #include <psp2/sysmodule.h>
@@ -61,6 +62,8 @@ int sceShellUtilUnlock(SceShellUtilLockType t) { (void)t; locked--; return 0; }
 int sceSysmoduleLoadModule(SceSysmoduleModuleId id) { (void)id; return 0; }
 int sceSqliteConfigMallocMethods(SceSqliteMallocMethods *m) { (void)m; return 0; }
 int sceKernelPowerTick(SceKernelPowerTickType t) { (void)t; return 0; }
+int sceRtcGetCurrentClockLocalTime(SceDateTime *d)
+{ d->year = 2026; d->month = 12; d->day = 23; d->hour = 0; d->minute = 30; return 0; }
 int sceKernelDelayThread(SceUInt d) { (void)d; return 0; }
 int sceKernelExitProcess(int r)
 {
@@ -92,6 +95,7 @@ int sceCtrlPeekBufferPositive(int port, SceCtrlData *d, int n)
 	case 'D': d->buttons = SCE_CTRL_DOWN; break;
 	case 'X': d->buttons = SCE_CTRL_CROSS; break;
 	case 'O': d->buttons = SCE_CTRL_CIRCLE; break;
+	case 'K': d->buttons = SCE_CTRL_SQUARE; break;
 	case 'T': {   /* Shell app.db'yi degistiriyormus gibi */
 		char a[512]; map("ur0:shell/db/app.db", a);
 		sqlite3 *db; __real_sqlite3_open_v2(a, &db, SQLITE_OPEN_READWRITE, NULL);
