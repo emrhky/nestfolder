@@ -42,7 +42,8 @@ if cmp -s "$T/c.db" "$T/c0.db"; then echo "ok    dolu menu: dosya degismedi"; el
 
 # --- bozuk dizin (tema araclarinin biraktigi "missing from index")
 python3 make_db.py "$T/i.db" badidx
-check "bozuk dizin: eski hata"   "missing from index idx_theme_time" "$T/test_main" fix "$T/i.db"
+# (SQLite surumune gore "missing from index X" ya da "wrong # of entries in index X")
+check "bozuk dizin: eski hata"   "index idx_theme_time" "$T/test_main" fix "$T/i.db"
 python3 make_db.py "$T/i2.db" badidx
 python3 - "$T/i2.db" > "$T/before.txt" <<'PY'
 import sqlite3, sys
