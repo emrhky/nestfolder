@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.1.1
+
+**New**
+
+- An inner folder shows a second, slightly smaller ring in ice blue, so you can see
+  that you are one level down. To turn it off, create an empty file named `noring`
+  in `ux0:data/nestfolder/` and restart.
+- Installer: the main screen shows the installed plugin version and tells you when a
+  new version is waiting to be installed.
+- Installer: new LiveArea design.
+
+**Fixed**
+
+- Moving or deleting the last app of an inner folder no longer leaves an empty outer
+  folder on the home screen when nothing else was in it.
+- Uninstalling also removes the inner folder's small picture from the icon of the
+  outer folder.
+- Installer: restoring a layout could make the Vita rebuild its database at the next
+  start, which lost the layout. The installer now checks `app.db` once more right
+  before the restart and matches the backup to the current memory card.
+
+**Notes**
+
+- If 1.1.0 left an empty folder behind, put any app into it and drag it out again.
+  The folder goes away.
+- Tested on a real Vita on 3.65, together with livearea_nolimits.
+
 ## 1.1.0
 
 **New**

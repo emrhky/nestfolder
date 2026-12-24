@@ -76,12 +76,28 @@ check "duzen: yeni uygulamalar"   "apps=20 missing=16" "$T/test_main" missing "$
 echo bozuk > "$T/l3.db"
 check "duzen: bozuk kayit"        "missing=-1"         "$T/test_main" missing "$T/l1.db" "$T/l3.db"
 
+# --- geri yuklenen yedek sistemin su anki kart kimligini ve surumunu almali
+python3 make_db.py "$T/b1.db"; python3 make_db.py "$T/b2.db"; python3 make_db.py "$T/b3.db"
+q() { python3 -c "import sqlite3,sys;d=sqlite3.connect(sys.argv[1]);r=d.execute(sys.argv[2]).fetchall() if len(sys.argv)<4 else 0;d.commit();print(r)" "$@"; }
+q "$T/b2.db" "UPDATE tbl_config SET val='KART-YENI' WHERE ikey=1" >/dev/null
+q "$T/b2.db" "PRAGMA user_version=2000" >/dev/null
+check "yedek uydur"              "r=0"            "$T/test_main" adopt "$T/b1.db" "$T/b2.db"
+check "yedek: kart kimligi"      "[(1, 'KART-YENI'), (2, 7)]" q "$T/b1.db" "SELECT * FROM tbl_config ORDER BY ikey"
+check "yedek: user_version"      "[(2000,)]"      q "$T/b1.db" "PRAGMA user_version"
+q "$T/b2.db" "DELETE FROM tbl_config WHERE ikey=1" >/dev/null
+check "yedek uydur: kartsiz"     "r=0"            "$T/test_main" adopt "$T/b3.db" "$T/b2.db"
+check "yedek: kartsiz kimlik yok" "[(2, 7)]"      q "$T/b3.db" "SELECT * FROM tbl_config ORDER BY ikey"
+check "yedek uydur: canli bozuk" "r=-1"           "$T/test_main" adopt "$T/b3.db" "$T/l3.db"
+
 # --- 3. seviye
 check "3. seviye yok"    "deep=0"         "$T/test_main" stats "$T/s.db"
 python3 make_db.py "$T/deep.db" deep
 check "3. seviye sayimi" "nested=3 nested_no_tid=1 free=16 our_tid=3 deep=1" "$T/test_main" stats "$T/deep.db"
 check "3. seviye: hepsi cikar" "r=0 moved=3" "$T/test_main" unnest "$T/deep.db"
 check "3. seviye: cikinca yok" "nested=0"    "$T/test_main" stats "$T/deep.db"
+
+# --- kaldirinca ust klasorun simgesi
+python3 test_icon.py "$T/test_main" "$T" || fail=1
 
 # --- gecersiz dosya
 echo "x" > "$T/bad.db"

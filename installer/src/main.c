@@ -1,5 +1,5 @@
 /*
- * nestfolder kurulum uygulamasi (VPK) - 1.1.0
+ * nestfolder kurulum uygulamasi (VPK) - 1.1.1
  *
  * Dil: Vita sistem dili Turkce ise Turkce, degilse Ingilizce (lang.h).
  * Onay/geri tuslari sistemin "Enter" ayarina gore (X ya da O).
@@ -54,8 +54,8 @@
 #include "vfs_sceio.h"
 #include "vsqlite.h"
 
-#define APP_VERSION    "1.1.0"
-#define PLUGIN_VERSION "1.1.0"
+#define APP_VERSION    "1.1.1"
+#define PLUGIN_VERSION "1.1.1"
 
 int g_tr;   /* lang.h */
 
@@ -519,6 +519,49 @@ static int write_live_db(const char *src, const fsum_t *want)
 	return -1;
 }
 
+/* Yazilan app.db; yeniden baslatmadan hemen once son kez denetlenir */
+static const char *live_src;
+static fsum_t live_want;
+
+static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+
+/* SQLite degisiklik sayaci (basliktaki 24 ve 92): canli dosyanin sayacindan
+ * buyuk olsun ki Shell, bellekteki eski sayfalari yeni dosyayla karistirmasin */
+static int bump_counter(const char *path, const char *live)
+{
+	uint8_t a[4], b[4];      /* a: canli dosya; okunamiyorsa 0 */
+	int ok = 0;
+	SceUID fl = sceIoOpen(live, SCE_O_RDONLY, 0), fd = sceIoOpen(path, SCE_O_RDWR, 0);
+	if (fl < 0 || sceIoLseek(fl, 24, SCE_SEEK_SET) != 24 || sceIoRead(fl, a, 4) != 4) memset(a, 0, 4);
+	if (fd >= 0 && sceIoLseek(fd, 24, SCE_SEEK_SET) == 24 && sceIoRead(fd, b, 4) == 4) {
+		uint32_t n = (be32(a) > be32(b) ? be32(a) : be32(b)) + 64;
+		uint8_t w[4] = {(uint8_t)(n >> 24), (uint8_t)(n >> 16), (uint8_t)(n >> 8), (uint8_t)n};
+		ok = sceIoLseek(fd, 24, SCE_SEEK_SET) == 24 && sceIoWrite(fd, w, 4) == 4 &&
+		     sceIoLseek(fd, 92, SCE_SEEK_SET) == 92 && sceIoWrite(fd, w, 4) == 4;
+	}
+	if (fl >= 0) sceIoClose(fl);
+	if (fd >= 0 && sceIoClose(fd) < 0) ok = 0;
+	return ok ? 0 : -1;
+}
+
+/* Dosya, Shell onu acik tutarken degistirilir. O sirada okuyan Shell yari
+ * yazilmis dosyayi "bozuk" diye isaretleyebilir (app.db-err) ve acilista
+ * app.db'yi silip bastan kurar; yarim kalan gunluk (app.db-journal) da eski
+ * sayfalari geri yazar. Dogru dosya yerindeyken ikisi de silinir. */
+static void settle_live_db(void)
+{
+	fsum_t now;
+	if (!live_src) return;
+	for (int t = 0; t < 3; t++) {
+		if (file_sum(LIVE_DB, &now) < 0 || !sum_eq(&now, &live_want)) write_live_db(live_src, &live_want);
+		sceIoRemove(LIVE_DB "-journal");
+		sceIoRemove(LIVE_DB "-err");
+		sceIoSync("ur0:", 0);
+		if (file_sum(LIVE_DB, &now) == 0 && sum_eq(&now, &live_want) &&
+		    !exists(LIVE_DB "-journal") && !exists(LIVE_DB "-err")) return;
+	}
+}
+
 /* Canli app.db'yi src ile degistir. Basarisizlikta ORIG_DB geri yazilir. */
 static int commit_db(const char *src, int check_unchanged)
 {
@@ -533,10 +576,14 @@ static int commit_db(const char *src, int check_unchanged)
 			return -1;
 		}
 	}
+	if (bump_counter(src, LIVE_DB) < 0) { LOGE(TR("Cannot prepare app.db; nothing written.", "app.db hazırlanamadı; hiçbir şey yazılmadı.")); return -1; }
 	if (file_sum(src, &want) < 0) { LOGE(TR("Cannot read the file to write: %s", "Yazılacak dosya okunamadı: %s"), src); return -1; }
-	if (write_live_db(src, &want) == 0) return 0;
+	if (write_live_db(src, &want) == 0) { live_src = src; live_want = want; return 0; }
 	LOGE(TR("Cannot write app.db, restoring the previous one...", "app.db yazılamadı, eski hali geri yükleniyor..."));
-	if (write_live_db(ORIG_DB, &orig_sum) == 0) LOGW(TR("Previous app.db restored.", "Eski app.db geri yüklendi."));
+	if (write_live_db(ORIG_DB, &orig_sum) == 0) {
+		sceIoRemove(LIVE_DB "-err");     /* bkz. settle_live_db */
+		LOGW(TR("Previous app.db restored.", "Eski app.db geri yüklendi."));
+	}
 	else LOGE(TR("Restore failed too! Copy %s to %s with VitaShell.",
 	             "Geri yükleme de başarısız! VitaShell ile %s dosyasını %s olarak kopyala."),
 	          FIRST_DB, LIVE_DB);
@@ -548,6 +595,8 @@ static int commit_db(const char *src, int check_unchanged)
  * =================================================================== */
 typedef struct {
 	int plugin;          /* 0 yok, 1 guncel, 2 farkli surum */
+	char ver[16];        /* kurulu eklentinin surumu ("?": bilinmiyor) */
+	int ver_cmp;         /* kurulu - paketteki: <0 eski, 0 ayni, >0 yeni; ver biliniyorsa */
 	const char *cfg;     /* etkin config yolu */
 	int cfg_line;        /* eklenti satiri *main'de */
 	int db_ok;
@@ -572,6 +621,28 @@ static void find_version(const char *text, const char *key, char out[16])
 	if (n) { memcpy(out, p, n); out[n] = 0; }
 }
 
+/* a - b: <0, 0, >0 ("1.10.0" > "1.9.9") */
+static int version_cmp(const char *a, const char *b)
+{
+	for (int i = 0; i < 3; i++) {
+		long x = strtol(a, (char **)&a, 10), y = strtol(b, (char **)&b, 10);
+		if (x != y) return x < y ? -1 : 1;
+		if (*a == '.') a++;
+		if (*b == '.') b++;
+	}
+	return 0;
+}
+
+/* Kurulu eklentinin surumu. Dosya paketteki ile ayniysa surumu bellidir;
+ * degilse eklentinin her acilista logunun ilk satirina yazdigi surum. */
+static void installed_version(int same, char out[16])
+{
+	strcpy(out, same ? PLUGIN_VERSION : "?");
+	if (same) return;
+	char *t = read_text(PLUGIN_LOG);
+	if (t) { find_version(t, "[nest] nestfolder ", out); free(t); }
+}
+
 static const char *active_cfg(void) { return exists(CFG_UX0) ? CFG_UX0 : CFG_UR0; }
 
 static void refresh_status(void)
@@ -580,6 +651,10 @@ static void refresh_status(void)
 	fsum_t a, b;
 	if (exists(PLUGIN_DST))
 		S.plugin = (file_sum(PLUGIN_DST, &a) == 0 && file_sum(PLUGIN_SRC, &b) == 0 && sum_eq(&a, &b)) ? 1 : 2;
+	if (S.plugin) {
+		installed_version(S.plugin == 1, S.ver);
+		if (S.ver[0] != '?') S.ver_cmp = version_cmp(S.ver, PLUGIN_VERSION);
+	}
 	S.cfg = active_cfg();
 	char *t = read_text(S.cfg);
 	if (t) { S.cfg_line = cfg_plugin_in_main(t); free(t); }
@@ -651,9 +726,8 @@ static int update_backup(void)
 	if (ur0 && copy_verified(CFG_UR0, UPD_UR0, NULL) < 0) return -1;
 	if (ux0 && copy_verified(CFG_UX0, UPD_UX0, NULL) < 0) return -1;
 	/* Calisan eklentinin surumu kendi logunun ilk satirinda yazar */
-	char ver[16] = "?", info[160];
-	char *t = read_text(PLUGIN_LOG);
-	if (t) { find_version(t, "[nest] nestfolder ", ver); free(t); }
+	char ver[16], info[160];
+	installed_version(0, ver);
 	snprintf(info, sizeof(info), "nestfolder installer %s backup before update\nplugin=%s\nconfig_ur0=%d\nconfig_ux0=%d\n",
 	         APP_VERSION, ver, ur0, ux0);
 	return write_mark(UPD_DONE, info);
@@ -762,6 +836,9 @@ static void reboot_now(void)
 	LOGOK(TR("Restarting...", "Yeniden başlatılıyor..."));
 	draw_help("");
 	sceKernelDelayThread(800 * 1000);
+	sceIoSync("ux0:", 0);
+	sceIoSync("ur0:", 0);
+	settle_live_db();     /* en son: ardindan bekleme yok */
 	scePowerRequestColdReset();
 	for (;;) sceKernelDelayThread(1000 * 1000);
 }
@@ -961,6 +1038,27 @@ static void op_previous(void)
 	finish(&p, 0);
 }
 
+/* WORK_DB'deki yedegi yazilmaya hazirla. strict: canli app.db okunamiyorsa vazgec */
+static int prepare_restore(plan_t *p, int strict)
+{
+	int n = 0;
+	if (db_repair_indexes(WORK_DB, &n, db_log) < 0) {
+		LOGE(TR("The backup is damaged: %s", "Yedek bozuk: %s"), db_error());
+		return -1;
+	}
+	if (db_adopt_system(WORK_DB, ORIG_DB) < 0) {
+		if (strict) {
+			LOGE(TR("The backup cannot be matched to this system: %s", "Yedek bu sisteme uydurulamadı: %s"), db_error());
+			return -1;
+		}
+		LOGW(TR("Current app.db is unreadable; the backup is used as it is.",
+		        "Şu anki app.db okunamıyor; yedek olduğu gibi kullanılacak."));
+	}
+	p->db_src = WORK_DB;
+	p->nchanges++;
+	return 0;
+}
+
 /* Son guncellemeden onceki app.db. config.txt'ye dokunulmaz. */
 static void op_restore_update(void)
 {
@@ -987,9 +1085,8 @@ static void op_restore_update(void)
 	if (sum_eq(&a, &orig_sum)) {
 		LOG(TR("app.db is the same as the backup.", "app.db yedekle aynı."));
 	} else {
-		p.db_src = UPD_DB;
+		if (prepare_restore(&p, 1) < 0) { finish(&p, 1); return; }
 		p.db_check = 1;
-		p.nchanges++;
 		LOG(TR("app.db will be restored from %s.", "app.db şuradan geri yüklenecek: %s"), UPD_DB);
 	}
 	finish(&p, 0);
@@ -1070,7 +1167,7 @@ static void op_layout_save(int i)
 
 static void op_layout_restore(int i)
 {
-	static char db[96];     /* plan dosya yolunu tutar */
+	char db[96];
 	plan_t p;
 	fsum_t a;
 	db_stats_t st;
@@ -1094,9 +1191,8 @@ static void op_layout_restore(int i)
 	if (sum_eq(&a, &orig_sum)) {
 		LOG(TR("app.db is the same as the saved layout.", "app.db kayıtlı düzenle aynı."));
 	} else {
-		p.db_src = db;
+		if (prepare_restore(&p, 1) < 0) { finish(&p, 1); return; }
 		p.db_check = 1;
-		p.nchanges++;
 		LOG(TR("app.db will be restored from slot %d.", "app.db, %d. yuvadan geri yüklenecek."), i + 1);
 	}
 	finish(&p, 0);
@@ -1139,9 +1235,8 @@ static void op_restore(void)
 		}
 	}
 	if (!sum_eq(&a, &orig_sum)) {
-		p.db_src = FIRST_DB;
+		if (prepare_restore(&p, 0) < 0) { finish(&p, 1); return; }
 		p.db_check = 0;
-		p.nchanges++;
 		LOG(TR("app.db will be restored from the first backup.", "app.db ilk yedekten geri yüklenecek."));
 		LOGW(TR("Note: bubbles of apps installed after the first backup may disappear.",
 		        "Not: ilk yedekten sonra kurulan uygulamaların balonları kaybolabilir."));
@@ -1222,12 +1317,18 @@ static int confirm_install(void)
 	if (S.plugin == 1)
 		LOG(TR("• Plugin file is already version %s; it will not be copied.",
 		       "• Eklenti dosyası zaten %s sürümünde; kopyalanmayacak."), PLUGIN_VERSION);
+	else if (S.plugin == 2 && S.ver[0] != '?' && S.ver_cmp != 0)
+		LOG(TR("• The plugin will change from version %s to %s.",
+		       "• Eklenti %s sürümünden %s sürümüne geçecek."), S.ver, PLUGIN_VERSION);
 	else if (S.plugin == 2)
 		LOG(TR("• %s will be replaced with version %s.",
 		       "• %s, %s sürümüyle değiştirilecek."), PLUGIN_DST, PLUGIN_VERSION);
 	else
 		LOG(TR("• nestfolder.suprx (%s) will be copied to ur0:tai/.",
 		       "• nestfolder.suprx (%s) ur0:tai/ klasörüne kopyalanacak."), PLUGIN_VERSION);
+	if (S.plugin == 2 && S.ver_cmp > 0)
+		LOGW(TR("• The installed version is newer. This goes back to an older one.",
+		        "• Kurulu sürüm daha yeni. Bu işlem eski bir sürüme döner."));
 	if (S.cfg_line)
 		LOG(TR("• %s already loads the plugin; it is left as is.",
 		       "• %s eklentiyi zaten yüklüyor; olduğu gibi kalır."), S.cfg);
@@ -1504,10 +1605,23 @@ static void draw_menu(int sel)
 	fill_rect(0, 0, SCR_W, SCR_H, C_BG);
 	draw_title(NULL);
 
-	snprintf(buf, sizeof(buf), TR("Plugin:       %s", "Eklenti:   %s"),
-	         S.plugin == 1 ? TR("installed (up to date)", "kurulu (güncel)") :
-	         S.plugin == 2 ? TR("installed (other version, can be updated)", "kurulu (farklı sürüm, güncellenebilir)") :
-	                         TR("not installed", "kurulu değil"));
+	if (S.plugin == 1)
+		snprintf(buf, sizeof(buf), TR("Plugin:       %s installed, up to date", "Eklenti:   %s kurulu, güncel"), S.ver);
+	else if (S.plugin == 2 && S.ver[0] == '?')
+		snprintf(buf, sizeof(buf), TR("Plugin:       other version installed, %s can be installed",
+		                              "Eklenti:   başka bir sürüm kurulu, %s kurulabilir"), PLUGIN_VERSION);
+	else if (S.plugin == 2 && S.ver_cmp < 0)
+		snprintf(buf, sizeof(buf), TR("Plugin:       %s installed, new version %s: please update",
+		                              "Eklenti:   %s kurulu, yeni sürüm %s var: güncelle"), S.ver, PLUGIN_VERSION);
+	else if (S.plugin == 2 && S.ver_cmp > 0)
+		snprintf(buf, sizeof(buf), TR("Plugin:       %s installed, newer than this app (%s)",
+		                              "Eklenti:   %s kurulu, bu uygulamadakinden (%s) yeni"), S.ver, PLUGIN_VERSION);
+	else if (S.plugin == 2)
+		snprintf(buf, sizeof(buf), TR("Plugin:       %s installed, but the file is different: update again",
+		                              "Eklenti:   %s kurulu ama dosyası farklı: yeniden güncelle"), S.ver);
+	else
+		snprintf(buf, sizeof(buf), TR("Plugin:       not installed (%s ready to install)",
+		                              "Eklenti:   kurulu değil (%s kurulmaya hazır)"), PLUGIN_VERSION);
 	draw_line(2, buf, S.plugin == 1 ? C_OK : C_WARN, C_BG);
 	snprintf(buf, sizeof(buf), TR("Config:       %s, line %s", "Config:    %s, satır %s"), S.cfg,
 	         S.cfg_line ? TR("present", "var") : TR("missing", "yok"));
@@ -1549,6 +1663,10 @@ static void draw_menu(int sel)
 		uint32_t bg = i == sel ? C_SEL_BG : C_BG;
 		clear_row(MENU_TOP + i, bg);
 		snprintf(buf, sizeof(buf), "%s %s", i == sel ? "→" : " ", menu_item(i));
+		if (i == 0 && S.plugin == 2 && S.ver[0] != '?' && S.ver_cmp != 0) {
+			size_t n = strlen(buf);
+			snprintf(buf + n, sizeof(buf) - n, " (%s → %s)", S.ver, PLUGIN_VERSION);
+		}
 		draw_text(2, MENU_TOP + i, buf, i == sel ? C_WHITE : C_TEXT, bg);
 	}
 	snprintf(buf, sizeof(buf), TR("↑↓: select   %s: choose", "↑↓: seç   %s: seç ve onaya geç"), K_OK);

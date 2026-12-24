@@ -34,6 +34,10 @@ int db_stats(const char *path, db_stats_t *st);
 int db_app_count(const char *path);
 int db_missing_apps(const char *a, const char *b);
 
+/* Geri yuklenecek yedege (path) canli app.db'nin user_version'ini ve hafiza
+ * karti kimligini yaz; yoksa Shell acilista app.db'yi bastan kurar. 0: tamam */
+int db_adopt_system(const char *path, const char *live);
+
 /* Bozuk dizinleri (or. tema araclarinin biraktigi "rowid 16 missing from
  * index idx_theme_time") tablodaki verilerden yeniden kurar; tablolara
  * dokunmaz. Yalnizca integrity_check'in TUM hatalari dizin hatasiysa calisir.

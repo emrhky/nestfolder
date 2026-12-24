@@ -21,6 +21,9 @@ def make(path, full_main=False, extra_nested=False):
     CREATE TABLE tbl_appinfo (titleId TEXT NOT NULL, key INT NOT NULL, val TEXT, PRIMARY KEY(titleId, key));
     CREATE TRIGGER tgr_deletePage2 AFTER DELETE ON tbl_appinfo_page BEGIN UPDATE tbl_appinfo_page SET pageNo = pageNo - 1 WHERE pageNo > old.pageNo; END;
     """)
+    db.execute("CREATE TABLE tbl_config (ikey INTEGER PRIMARY KEY NOT NULL, val)")
+    db.execute("INSERT INTO tbl_config VALUES (1,?),(2,7)", ("KART-ESKI",))
+    db.execute("PRAGMA user_version = 1000")
     # ana sayfalar 0,1 ; klasor sayfalari negatif
     db.execute("INSERT INTO tbl_appinfo_page(pageId,pageNo) VALUES (100,0),(101,1),(200,-11),(201,-12),(202,-13),(203,-14)")
     def app(page,pos,tid,title):

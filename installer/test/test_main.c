@@ -23,6 +23,9 @@ int main(int argc, char **argv) {
 		printf("r=%d changed=%d %s\n", r, n, r ? db_error() : "");
 	} else if (!strcmp(c, "missing")) {
 		printf("apps=%d missing=%d\n", db_app_count(argv[2]), db_missing_apps(argv[2], argv[3]));
+	} else if (!strcmp(c, "adopt")) {
+		int r = db_adopt_system(argv[2], argv[3]);
+		printf("r=%d %s\n", r, r ? db_error() : "");
 	} else if (!strcmp(c, "repair")) {
 		int n; int r = db_repair_indexes(argv[2], &n, lg);
 		db_stats_t s; db_stats(argv[2], &s);

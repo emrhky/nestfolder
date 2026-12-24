@@ -134,6 +134,20 @@ SceOff sceIoLseek(SceUID fd, SceOff o, int w) { return lseek(fd - 1, o, w); }
 int sceIoSyncByFd(SceUID fd, int f) { (void)f; return fsync(fd - 1); }
 int sceIoChstatByFd(SceUID fd, const SceIoStat *st, unsigned int bits)
 { return (bits & SCE_CST_SIZE) ? ftruncate(fd - 1, st->st_size) : 0; }
+/* NEST_RACE: yeniden baslatmadan once Shell yeni app.db'yi bozuk saymis, gunluk
+ * birakmis ve dosyaya yazmis gibi yap (bir kez) */
+int sceIoSync(const char *d, unsigned int u)
+{
+	(void)u;
+	if (getenv("NEST_RACE") && !strcmp(d, "ux0:")) {
+		static const char *const f[] = {"ur0:shell/db/app.db-err", "ur0:shell/db/app.db-journal"};
+		char a[512];
+		for (int i = 0; i < 2; i++) { map(f[i], a); FILE *o = fopen(a, "wb"); fputs("x", o); fclose(o); }
+		map("ur0:shell/db/app.db", a);
+		FILE *o = fopen(a, "r+b"); fseek(o, 5000, SEEK_SET); fputs("BOZUK", o); fclose(o);
+	}
+	return 0;
+}
 int sceIoRemove(const char *p) { char a[512]; map(p, a); return unlink(a) < 0 ? -1 : 0; }
 int sceIoMkdir(const char *p, SceMode m) { char a[512]; map(p, a); return mkdir(a, m) < 0 ? -1 : 0; }
 int sceIoRename(const char *o, const char *n)

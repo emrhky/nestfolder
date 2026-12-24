@@ -282,6 +282,58 @@ int db_app_count(const char *path)
 	return n;
 }
 
+/* Geri yuklenecek yedegi sistemin su anki haline uydur. Shell acilista bunlari
+ * karsilastirir; biri tutmazsa app.db'yi bastan kurar ve duzen kaybolur:
+ *   user_version        bicim, dil ve bolge
+ *   tbl_config ikey=1   en son kullanilan hafiza kartinin kimligi */
+int db_adopt_system(const char *path, const char *live)
+{
+	sqlite3 *dl = db_open(live), *db = dl ? db_open(path) : NULL;
+	sqlite3_stmt *st = NULL;
+	char *mid = NULL, sql[64];
+	int ver = 0, ret = -1, rc;
+	if (!dl || !db) goto out;
+	if (query_int(dl, "PRAGMA user_version", &ver) < 0) goto out;
+	if (sqlite3_prepare_v2(dl, "SELECT val FROM tbl_config WHERE ikey = 1", -1, &st, NULL) != SQLITE_OK) {
+		set_err(TR("SQL error: %s", "SQL hatası: %s"), sqlite3_errmsg(dl));
+		goto out;
+	}
+	rc = sqlite3_step(st);
+	if (rc == SQLITE_ROW) {
+		const char *v = (const char *)sqlite3_column_text(st, 0);
+		if (v) {
+			mid = malloc(strlen(v) + 1);
+			if (!mid) { set_err(TR("out of memory", "bellek yetersiz")); goto out; }
+			strcpy(mid, v);
+		}
+	} else if (rc != SQLITE_DONE) {
+		set_err(TR("SQL error: %s", "SQL hatası: %s"), sqlite3_errmsg(dl));
+		goto out;
+	}
+	sqlite3_finalize(st); st = NULL;
+	if (exec_sql(db, "BEGIN") < 0) goto out;
+	snprintf(sql, sizeof(sql), "PRAGMA user_version = %d", ver);
+	if (exec_sql(db, sql) < 0 || exec_sql(db, "DELETE FROM tbl_config WHERE ikey = 1") < 0) goto undo;
+	if (mid) {
+		if (sqlite3_prepare_v2(db, "INSERT INTO tbl_config(ikey, val) VALUES (1, ?)", -1, &st, NULL) != SQLITE_OK) goto undo;
+		sqlite3_bind_text(st, 1, mid, -1, SQLITE_TRANSIENT);
+		rc = sqlite3_step(st);
+		sqlite3_finalize(st); st = NULL;
+		if (rc != SQLITE_DONE) { set_err(TR("SQL error: %s", "SQL hatası: %s"), sqlite3_errmsg(db)); goto undo; }
+	}
+	if (exec_sql(db, "COMMIT") < 0) goto undo;
+	ret = integrity_ok(db) ? 0 : -1;
+	goto out;
+undo:
+	exec_sql(db, "ROLLBACK");
+out:
+	if (st) sqlite3_finalize(st);
+	free(mid);
+	if (db) sqlite3_close(db);
+	if (dl) sqlite3_close(dl);
+	return ret;
+}
+
 int db_missing_apps(const char *a, const char *b)
 {
 	sqlite3 *da = db_open(a), *dbb = da ? db_open(b) : NULL;
@@ -332,7 +384,7 @@ static void mark_from(sqlite3 *db, unsigned char *used, const char *sql)
 	sqlite3_finalize(st);
 }
 
-typedef struct { sqlite3_int64 rowid, pageId; int nested; char title[TITLE_MAX]; } row_t;
+typedef struct { sqlite3_int64 rowid, pageId; int nested, pos; char title[TITLE_MAX]; } row_t;
 
 int db_fix_titleids(const char *path, int *changed, db_log_t log)
 {
@@ -421,6 +473,102 @@ static int owner_page(sqlite3 *db, sqlite3_int64 page, sqlite3_int64 *owner)
 	return ok;
 }
 
+/* ===================================================================
+ *  Ust klasorun simgesinden cikan ic klasoru silme
+ *
+ *  Shell klasor simgesini hazir resim olarak reserved05'te tutar: DDS, DXT5,
+ *  128x128. Icerik Shell disinda degisince resmi yeniden cizmez; cikarilan ic
+ *  klasor simgede kalir. Resimde 10 yuva var, 32x32 (3-4-3); yuvalar arasinda
+ *  ortak 4x4 blok olmadigindan bir yuva komsusuna dokunmadan silinebilir.
+ *  Resim bu yerlesime uymuyorsa oldugu gibi birakilir.
+ * =================================================================== */
+#define IC_BLOCKS 32                 /* 128 / 4 */
+#define IC_HEAD   128                /* "DDS " + baslik */
+#define IC_SIZE   (IC_HEAD + IC_BLOCKS * IC_BLOCKS * 16)
+
+static int ic_slot(int bx, int by)
+{
+	static const signed char three[4] = {2, 12, 22, 0}, four[4] = {-3, 7, 17, 27};
+	int row = by >= 3 && by < 12 ? 0 : by >= 12 && by < 20 ? 1 : by >= 20 && by < 29 ? 2 : -1;
+	if (row < 0) return -1;
+	for (int i = 0; i < (row == 1 ? 4 : 3); i++) {
+		int x0 = row == 1 ? four[i] : three[i];
+		if (bx >= x0 && bx < x0 + 8) return row == 0 ? i : row == 1 ? 3 + i : 7 + i;
+	}
+	return -1;
+}
+
+/* DXT5 blogunda gorunen piksel var mi? */
+static int ic_visible(const unsigned char *b)
+{
+	int a[8] = {b[0], b[1]};
+	unsigned long long bits = 0;
+	for (int i = 0; i < 6; i++) bits |= (unsigned long long)b[2 + i] << (8 * i);
+	if (a[0] > a[1]) for (int i = 1; i < 7; i++) a[1 + i] = ((7 - i) * a[0] + i * a[1]) / 7;
+	else { for (int i = 1; i < 5; i++) a[1 + i] = ((5 - i) * a[0] + i * a[1]) / 5; a[6] = 0; a[7] = 255; }
+	for (int i = 0; i < 16; i++) if (a[(bits >> (3 * i)) & 7] > 24) return 1;
+	return 0;
+}
+
+/* before: tasimadan onceki dolu yuvalar, gone: bosalanlar (bit maskesi).
+ * 1: img degisti */
+static int ic_erase(unsigned char *img, int len, unsigned before, unsigned gone)
+{
+	static const unsigned char head[] = {'D', 'D', 'S', ' ', 124, 0, 0, 0};
+	unsigned seen = 0;
+	if (!gone || len < IC_SIZE || memcmp(img, head, sizeof(head)) != 0 || memcmp(img + 84, "DXT5", 4) != 0 ||
+	    img[12] != 128 || img[13] || img[16] != 128 || img[17]) return 0;
+	for (int i = 0; i < IC_BLOCKS * IC_BLOCKS; i++) {
+		int s = ic_slot(i % IC_BLOCKS, i / IC_BLOCKS);
+		if (!ic_visible(img + IC_HEAD + i * 16)) continue;
+		if (s < 0) return 0;         /* yuvalarin disinda resim: beklenen yerlesim degil */
+		seen |= 1u << s;
+	}
+	if (seen != before) return 0;    /* resim klasorun icerigiyle ortusmuyor */
+	for (int i = 0; i < IC_BLOCKS * IC_BLOCKS; i++) {
+		int s = ic_slot(i % IC_BLOCKS, i / IC_BLOCKS);
+		if (s >= 0 && (gone >> s) & 1u) memset(img + IC_HEAD + i * 16, 0, 16);
+	}
+	return 1;
+}
+
+/* page: ic klasorlerin ciktigi klasor sayfasi. Yalnizca gorunus: hata olursa
+ * simge eski halinde kalir, islem surer. */
+static void fix_folder_image(sqlite3 *db, sqlite3_int64 page, unsigned gone)
+{
+	sqlite3_stmt *st = NULL;
+	unsigned char *img = NULL;
+	sqlite3_int64 rowid = 0;
+	unsigned left = 0;
+	int len = 0;
+	if (sqlite3_prepare_v2(db, "SELECT pos FROM tbl_appinfo_icon WHERE pageId = ?", -1, &st, NULL) != SQLITE_OK) return;
+	sqlite3_bind_int64(st, 1, page);
+	while (sqlite3_step(st) == SQLITE_ROW) {
+		int p = sqlite3_column_int(st, 0);
+		if (p >= 0 && p < 10) left |= 1u << p;
+	}
+	sqlite3_finalize(st); st = NULL;
+	if (sqlite3_prepare_v2(db, "SELECT f.rowid, f.reserved05 FROM tbl_appinfo_icon f, tbl_appinfo_page p "
+	                       "WHERE p.pageId = ? AND f.icon0Type = 7 AND "
+	                       "CAST(f.reserved01 AS INTEGER) = p.pageNo LIMIT 1", -1, &st, NULL) != SQLITE_OK) return;
+	sqlite3_bind_int64(st, 1, page);
+	if (sqlite3_step(st) == SQLITE_ROW) {
+		const void *b = sqlite3_column_blob(st, 1);
+		rowid = sqlite3_column_int64(st, 0);
+		len = sqlite3_column_bytes(st, 1);
+		if (b && len >= IC_SIZE && len <= IC_SIZE + 4096 && (img = malloc((size_t)len)) != NULL) memcpy(img, b, (size_t)len);
+	}
+	sqlite3_finalize(st); st = NULL;
+	if (img && ic_erase(img, len, left | gone, gone) &&
+	    sqlite3_prepare_v2(db, "UPDATE tbl_appinfo_icon SET reserved05 = ? WHERE rowid = ?", -1, &st, NULL) == SQLITE_OK) {
+		sqlite3_bind_blob(st, 1, img, len, SQLITE_TRANSIENT);
+		sqlite3_bind_int64(st, 2, rowid);
+		sqlite3_step(st);
+		sqlite3_finalize(st);
+	}
+	free(img);
+}
+
 int db_unnest_all(const char *path, int *moved, db_log_t log)
 {
 	*moved = 0;
@@ -432,7 +580,7 @@ int db_unnest_all(const char *path, int *moved, db_log_t log)
 	int n = 0, ret = -1;
 	if (!rows) { set_err(TR("out of memory", "bellek yetersiz")); goto out; }
 
-	if (sqlite3_prepare_v2(db, "SELECT rowid, title, pageId FROM tbl_appinfo_icon "
+	if (sqlite3_prepare_v2(db, "SELECT rowid, title, pageId, pos FROM tbl_appinfo_icon "
 	                       "WHERE icon0Type = 7 AND pageId IN " FOLDER_PAGES
 	                       " ORDER BY pageId, pos", -1, &st, NULL) != SQLITE_OK) {
 		set_err(TR("SQL error: %s", "SQL hatası: %s"), sqlite3_errmsg(db));
@@ -442,6 +590,7 @@ int db_unnest_all(const char *path, int *moved, db_log_t log)
 		rows[n].rowid = sqlite3_column_int64(st, 0);
 		copy_title(rows[n].title, sqlite3_column_text(st, 1));
 		rows[n].pageId = sqlite3_column_int64(st, 2);
+		rows[n].pos = sqlite3_column_int(st, 3);
 		n++;
 	}
 	sqlite3_finalize(st); st = NULL;
@@ -497,6 +646,14 @@ int db_unnest_all(const char *path, int *moved, db_log_t log)
 	}
 	sqlite3_finalize(st); st = NULL;
 	if (*moved != n) { exec_sql(db, "ROLLBACK"); *moved = 0; goto out; }
+	/* satirlar pageId sirali: her ust klasor bir kez */
+	for (int i = 0; i < n; ) {
+		sqlite3_int64 page = rows[i].pageId;
+		unsigned gone = 0;
+		for (; i < n && rows[i].pageId == page; i++)
+			if (rows[i].pos >= 0 && rows[i].pos < 10) gone |= 1u << rows[i].pos;
+		fix_folder_image(db, page, gone);
+	}
 	if (exec_sql(db, "COMMIT") < 0) { exec_sql(db, "ROLLBACK"); *moved = 0; goto out; }
 	ret = integrity_ok(db) ? 0 : -1;
 out:

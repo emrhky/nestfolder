@@ -24,6 +24,7 @@ needs nestfolder 1.1.0 or newer.
 - Move apps into an inner folder, rearrange them, rename the folder.
 - Drag an app out of an inner folder and it stays in the outer folder.
 - The outer folder's icon shows the inner folder, and icons update without a restart.
+- A second, ice-blue ring shows when you are in an inner folder.
 - Save up to 5 home screen layouts and restore them from the installer app.
 
 ## Install
