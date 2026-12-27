@@ -39,6 +39,7 @@ def run(name, before, changed):
     out = subprocess.run([sys.argv[1], "unnest", db], capture_output=True, text=True).stdout
     c = sqlite3.connect(db)
     got = c.execute("SELECT reserved05 FROM tbl_appinfo_icon WHERE title='Test A'").fetchone()[0]
+    c.close()
     # Test A: 0 ve 2 ic klasor, 1 uygulama. Geride yalnizca uygulama kalmali.
     want = before
     if changed:

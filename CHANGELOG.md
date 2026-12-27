@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.2 (local audit build, experimental)
+
+- Check the folder graph and full query results before publishing changes. Replace fixed installer row and home-page maps with count-based allocation.
+- Run integrity checks inside transactions. Preserve the original SQLite type of the memory-card ID. Refuse incompatible app sets on restore.
+- Stage DB, plugin, config and layout files. Check for concurrent edits, retain previous files through verification and attempt reverse rollback on errors. Leave Shell sidecars alone.
+- Keep the native unregister path intact. An empty outer folder can remain. Issue #2 is still open.
+- Guard vector copies, page identities, reference acquisition, preview slot reuse, nested creation callbacks, ID scans and hook lifecycle.
+- Add host SQLite, mock filesystem and ARM regression tests. See [audit results](AUDIT.md) and [recovery instructions](RECOVERY.md) before testing.
+
 ## 1.1.1
 
 **New**

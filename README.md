@@ -1,5 +1,7 @@
 # nestfolder
 
+> **Local experimental build 1.1.2.** The upstream hardware claims below refer to earlier builds. See [audit and limitations](AUDIT.md) and [backup and rollback](RECOVERY.md) first. This build has not been tested on a Vita. Move games to home before uninstalling them. The upstream deletion hang remains unresolved.
+
 Folders inside folders on the PS Vita home screen (LiveArea).
 
 The stock Vita lets you group apps into folders, but a folder can't hold another

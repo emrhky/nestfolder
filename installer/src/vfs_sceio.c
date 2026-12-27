@@ -86,7 +86,7 @@ static int nf_truncate(sqlite3_file *f, sqlite3_int64 size)
 static int nf_sync(sqlite3_file *f, int flags)
 {
 	(void)flags;
-	sceIoSyncByFd(((nfile_t *)f)->fd, 0);
+	if (sceIoSyncByFd(((nfile_t *)f)->fd, 0) < 0) return SQLITE_IOERR_FSYNC;
 	return SQLITE_OK;
 }
 
@@ -121,7 +121,7 @@ static int nv_open(sqlite3_vfs *v, const char *name, sqlite3_file *f, int flags,
 		p->path[len++] = (char)('0' + (n / 10) % 10);
 		p->path[len++] = (char)('0' + n % 10);
 		p->path[len] = 0;
-		flags |= SQLITE_OPEN_CREATE | SQLITE_OPEN_DELETEONCLOSE | SQLITE_OPEN_READWRITE;
+		flags |= SQLITE_OPEN_EXCLUSIVE | SQLITE_OPEN_CREATE | SQLITE_OPEN_DELETEONCLOSE | SQLITE_OPEN_READWRITE;
 	}
 	int mode;
 	if (flags & SQLITE_OPEN_READWRITE) {

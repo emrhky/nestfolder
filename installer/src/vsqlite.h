@@ -11,6 +11,9 @@
 #else
 typedef struct sqlite3 sqlite3;
 typedef struct sqlite3_stmt sqlite3_stmt;
+typedef struct sqlite3_value sqlite3_value;
+sqlite3_value *sqlite3_column_value(sqlite3_stmt *, int);
+int sqlite3_bind_value(sqlite3_stmt *, int, const sqlite3_value *);
 typedef long long sqlite3_int64;
 
 #define SQLITE_OK        0

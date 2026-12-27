@@ -10,8 +10,8 @@
 
 #define FLDR_MAX 100000
 #define TITLE_MAX 64
-#define MAX_ROWS 512
-#define MAX_PAGES 64
+
+
 
 static char err_buf[256];
 const char *db_error(void) { return err_buf; }
@@ -92,6 +92,7 @@ static int exec_sql(sqlite3 *db, const char *sql)
 	return 0;
 }
 
+static int layout_ok(sqlite3 *db);
 static int integrity_ok(sqlite3 *db)
 {
 	sqlite3_stmt *st;
@@ -160,14 +161,15 @@ int db_repair_indexes(const char *path, int *repaired, db_log_t log)
 	if (!db) return -1;
 	int c = check_indexes(db, names, &n);
 	if (c == 0) { ret = 0; goto out; }
-	if (c < 0) { integrity_ok(db); goto out; }   /* mesaji hazirla */
+	if (c < 0) { integrity_ok(db); goto out; }
+	if (exec_sql(db,"BEGIN") < 0) goto out;   /* mesaji hazirla */
 	for (int i = 0; i < n; i++) {
 		char sql[IDX_NAME + 16];
 		snprintf(sql, sizeof(sql), "REINDEX \"%.*s\"", IDX_NAME - 1, names[i]);
 		if (exec_sql(db, sql) < 0) goto out;
 		logf_(log, TR("  index %s rebuilt", "  %s dizini yeniden kuruldu"), names[i]);
 	}
-	if (!integrity_ok(db)) goto out;
+	if (!integrity_ok(db) || exec_sql(db,"COMMIT")<0) goto out;
 	*repaired = n;
 	ret = 0;
 out:
@@ -196,8 +198,15 @@ static int query_int(sqlite3 *db, const char *sql, int *out)
  * =================================================================== */
 typedef struct { sqlite3_int64 pageId; int pageNo; unsigned used; } mpage_t;
 
-static int load_main_pages(sqlite3 *db, mpage_t *pg, int *npg)
+static int load_main_pages(sqlite3 *db, mpage_t **out, int *npg)
 {
+	int cap;
+	*out=NULL;
+	if (query_int(db,"SELECT count(*) FROM tbl_appinfo_page WHERE pageNo>=0",&cap) ||
+	    cap<0 || cap>2147483647/MAIN_PAGE_SLOTS) return -1;
+	mpage_t *pg=calloc(cap ? cap : 1,sizeof(*pg));
+	if (!pg) { set_err("Cannot allocate home page map"); return -1; }
+	*out=pg;
 	sqlite3_stmt *st, *st2;
 	*npg = 0;
 	if (sqlite3_prepare_v2(db, "SELECT pageId, pageNo FROM tbl_appinfo_page "
@@ -205,13 +214,16 @@ static int load_main_pages(sqlite3 *db, mpage_t *pg, int *npg)
 		set_err(TR("SQL error: %s", "SQL hatası: %s"), sqlite3_errmsg(db));
 		return -1;
 	}
-	while (sqlite3_step(st) == SQLITE_ROW && *npg < MAX_PAGES) {
+	int rc;
+	while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+		if (*npg == cap) break;
 		pg[*npg].pageId = sqlite3_column_int64(st, 0);
 		pg[*npg].pageNo = sqlite3_column_int(st, 1);
 		pg[*npg].used = 0;
 		(*npg)++;
 	}
 	sqlite3_finalize(st);
+	if (rc != SQLITE_DONE || *npg != cap) { set_err("Incomplete home page scan"); return -1; }
 	if (sqlite3_prepare_v2(db, "SELECT pos FROM tbl_appinfo_icon WHERE pageId = ?",
 	                       -1, &st2, NULL) != SQLITE_OK) {
 		set_err(TR("SQL error: %s", "SQL hatası: %s"), sqlite3_errmsg(db));
@@ -219,16 +231,19 @@ static int load_main_pages(sqlite3 *db, mpage_t *pg, int *npg)
 	}
 	for (int i = 0; i < *npg; i++) {
 		sqlite3_reset(st2);
-		sqlite3_bind_int64(st2, 1, pg[i].pageId);
-		while (sqlite3_step(st2) == SQLITE_ROW) {
+		if (sqlite3_bind_int64(st2, 1, pg[i].pageId) != SQLITE_OK) goto incomplete;
+		while ((rc = sqlite3_step(st2)) == SQLITE_ROW) {
 			int pos = sqlite3_column_int(st2, 0);
 			/* Beklenmeyen pos: o sayfayi dolu say, dokunma */
 			if (pos < 0 || pos >= MAIN_PAGE_SLOTS) pg[i].used = (1u << MAIN_PAGE_SLOTS) - 1;
 			else pg[i].used |= 1u << pos;
 		}
+		if (rc != SQLITE_DONE) goto incomplete;
 	}
 	sqlite3_finalize(st2);
 	return 0;
+incomplete:
+	sqlite3_finalize(st2); set_err("Incomplete slot scan"); return -1;
 }
 
 static int count_free(const mpage_t *pg, int npg)
@@ -261,9 +276,10 @@ int db_stats(const char *path, db_stats_t *s)
 	               "WHERE c.icon0Type = 7 AND p.pageNo < 0 AND EXISTS (SELECT 1 FROM tbl_appinfo_icon f "
 	               "WHERE f.icon0Type = 7 AND CAST(f.reserved01 AS INTEGER) = p.pageNo AND f.pageId IN "
 	               FOLDER_PAGES ")", &s->deep);
-	mpage_t pg[MAX_PAGES]; int npg;
-	if (r == 0 && load_main_pages(db, pg, &npg) == 0) s->free_slots = count_free(pg, npg);
+	mpage_t *pg=NULL; int npg;
+	if (r == 0 && load_main_pages(db, &pg, &npg) == 0) s->free_slots = count_free(pg, npg);
 	else r = -1;
+	free(pg);
 	char names[MAX_BAD_IDX][IDX_NAME]; int nbad;
 	s->bad_index = check_indexes(db, names, &nbad) == 1 ? nbad : 0;
 	sqlite3_close(db);
@@ -290,7 +306,8 @@ int db_adopt_system(const char *path, const char *live)
 {
 	sqlite3 *dl = db_open(live), *db = dl ? db_open(path) : NULL;
 	sqlite3_stmt *st = NULL;
-	char *mid = NULL, sql[64];
+	sqlite3_stmt *card = NULL;
+	char sql[64];
 	int ver = 0, ret = -1, rc;
 	if (!dl || !db) goto out;
 	if (query_int(dl, "PRAGMA user_version", &ver) < 0) goto out;
@@ -298,37 +315,34 @@ int db_adopt_system(const char *path, const char *live)
 		set_err(TR("SQL error: %s", "SQL hatası: %s"), sqlite3_errmsg(dl));
 		goto out;
 	}
-	rc = sqlite3_step(st);
-	if (rc == SQLITE_ROW) {
-		const char *v = (const char *)sqlite3_column_text(st, 0);
-		if (v) {
-			mid = malloc(strlen(v) + 1);
-			if (!mid) { set_err(TR("out of memory", "bellek yetersiz")); goto out; }
-			strcpy(mid, v);
-		}
-	} else if (rc != SQLITE_DONE) {
-		set_err(TR("SQL error: %s", "SQL hatası: %s"), sqlite3_errmsg(dl));
+	card = st;
+	st = NULL;
+	rc = sqlite3_step(card);
+	if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+		set_err("Cannot read card identifier");
 		goto out;
 	}
-	sqlite3_finalize(st); st = NULL;
 	if (exec_sql(db, "BEGIN") < 0) goto out;
 	snprintf(sql, sizeof(sql), "PRAGMA user_version = %d", ver);
 	if (exec_sql(db, sql) < 0 || exec_sql(db, "DELETE FROM tbl_config WHERE ikey = 1") < 0) goto undo;
-	if (mid) {
+	if (rc == SQLITE_ROW) {
 		if (sqlite3_prepare_v2(db, "INSERT INTO tbl_config(ikey, val) VALUES (1, ?)", -1, &st, NULL) != SQLITE_OK) goto undo;
-		sqlite3_bind_text(st, 1, mid, -1, SQLITE_TRANSIENT);
+		sqlite3_value *value = sqlite3_column_value(card,0);
+		if (!value || sqlite3_bind_value(st,1,value)!=SQLITE_OK) {
+			set_err("Cannot copy card identifier"); goto undo;
+		}
 		rc = sqlite3_step(st);
 		sqlite3_finalize(st); st = NULL;
 		if (rc != SQLITE_DONE) { set_err(TR("SQL error: %s", "SQL hatası: %s"), sqlite3_errmsg(db)); goto undo; }
 	}
-	if (exec_sql(db, "COMMIT") < 0) goto undo;
-	ret = integrity_ok(db) ? 0 : -1;
+	if (!integrity_ok(db) || !layout_ok(db) || exec_sql(db, "COMMIT") < 0) goto undo;
+	ret = 0;
 	goto out;
 undo:
 	exec_sql(db, "ROLLBACK");
 out:
 	if (st) sqlite3_finalize(st);
-	free(mid);
+	sqlite3_finalize(card);
 	if (db) sqlite3_close(db);
 	if (dl) sqlite3_close(dl);
 	return ret;
@@ -341,14 +355,15 @@ int db_missing_apps(const char *a, const char *b)
 	int n = -1, rc = 0;
 	if (!da || !dbb) goto out;
 	if (sqlite3_prepare_v2(da, "SELECT DISTINCT titleId FROM " APPS, -1, &sa, NULL) != SQLITE_OK ||
-	    sqlite3_prepare_v2(dbb, "SELECT 1 FROM tbl_appinfo_icon WHERE titleId = ?", -1, &sb, NULL) != SQLITE_OK) {
+	    sqlite3_prepare_v2(dbb, "SELECT 1 FROM tbl_appinfo_icon WHERE icon0Type<>7 AND titleId = ?", -1, &sb, NULL) != SQLITE_OK) {
 		set_err(TR("SQL error: %s", "SQL hatası: %s"), sqlite3_errmsg(sa ? dbb : da));
 		goto out;
 	}
 	n = 0;
 	while ((rc = sqlite3_step(sa)) == SQLITE_ROW) {
 		sqlite3_reset(sb);
-		sqlite3_bind_text(sb, 1, (const char *)sqlite3_column_text(sa, 0), -1, SQLITE_TRANSIENT);
+		const char *id=(const char *)sqlite3_column_text(sa,0);
+		if (!id || sqlite3_bind_text(sb,1,id,-1,SQLITE_TRANSIENT)!=SQLITE_OK) { n=-1; break; }
 		int r = sqlite3_step(sb);
 		if (r == SQLITE_DONE) n++;
 		else if (r != SQLITE_ROW) { n = -1; break; }
@@ -376,12 +391,88 @@ static void mark_fldr(unsigned char *used, const unsigned char *t)
 	if (v > 0 && v < FLDR_MAX) used[v / 8] |= (unsigned char)(1u << (v % 8));
 }
 
-static void mark_from(sqlite3 *db, unsigned char *used, const char *sql)
+static int mark_from(sqlite3 *db, unsigned char *used, const char *sql)
 {
 	sqlite3_stmt *st;
-	if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return;  /* tablo yoksa atla */
-	while (sqlite3_step(st) == SQLITE_ROW) mark_fldr(used, sqlite3_column_text(st, 0));
+	if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return -1;
+	int rc;
+	while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+		const unsigned char *id = sqlite3_column_text(st, 0);
+		if (!id) break;
+		mark_fldr(used, id);
+	}
 	sqlite3_finalize(st);
+	return rc == SQLITE_DONE ? 0 : -1;
+}
+
+/* A negative page must have exactly one owner and reach a home page.
+ * Walk parent links iteratively so the stack does not depend on depth. */
+static int layout_ok(sqlite3 *db)
+{
+	int bad, n, rc, ok = 0;
+	sqlite3_stmt *st = NULL;
+	if (query_int(db,
+	    "SELECT EXISTS(SELECT 1 FROM tbl_appinfo_icon i LEFT JOIN tbl_appinfo_page p ON p.pageId=i.pageId "
+	    "WHERE p.pageId IS NULL OR typeof(i.pos)!='integer' OR i.pos NOT BETWEEN 0 AND 9 "
+	    "OR (i.icon0Type=7 AND NOT EXISTS(SELECT 1 FROM tbl_appinfo_page c WHERE c.pageNo<0 "
+	    "AND CAST(c.pageNo AS TEXT)=CAST(i.reserved01 AS TEXT)))) "
+	    "OR EXISTS(SELECT 1 FROM tbl_appinfo_icon GROUP BY pageId,pos HAVING count(*)>1) "
+	    "OR EXISTS(SELECT 1 FROM tbl_appinfo_icon WHERE titleId!='' GROUP BY titleId "
+	    "HAVING count(*)>1 AND max(icon0Type=7)) "
+	    "OR EXISTS(SELECT 1 FROM tbl_appinfo_page GROUP BY pageNo HAVING count(*)>1 "
+	    "OR typeof(pageNo)!='integer' OR pageNo NOT BETWEEN -2147483648 AND 2147483646) "
+	    "OR EXISTS(SELECT 1 FROM tbl_appinfo_icon WHERE icon0Type=7 GROUP BY CAST(reserved01 AS INTEGER) HAVING count(*)>1)",
+	    &bad) || bad || query_int(db,"SELECT count(*) FROM tbl_appinfo_page WHERE pageNo<0",&n) || n<0)
+		goto out;
+	/* Sorted page numbers, one parent per row. Mark each edge at most twice. */
+	typedef struct { int no, parent, state; } edge_t;
+	edge_t *edges = calloc(n ? n : 1, sizeof(*edges));
+	if (!edges) goto out;
+	if (sqlite3_prepare_v2(db,"SELECT CAST(f.reserved01 AS INTEGER),p.pageNo "
+	    "FROM tbl_appinfo_icon f JOIN tbl_appinfo_page p ON p.pageId=f.pageId "
+	    "WHERE f.icon0Type=7 ORDER BY 1",-1,&st,NULL)!=SQLITE_OK) goto release;
+	int count = 0;
+	while ((rc=sqlite3_step(st))==SQLITE_ROW && count<n) {
+		edges[count].no=sqlite3_column_int(st,0);
+		edges[count++].parent=sqlite3_column_int(st,1);
+	}
+	if (rc!=SQLITE_DONE || count!=n) goto release;
+	for (int i=0; i<n; i++) {
+		int key=edges[i].parent, lo=0, hi=n;
+		if (key>=0) { edges[i].parent=-1; continue; }
+		while (lo<hi) {
+			int mid=lo+(hi-lo)/2;
+			if (edges[mid].no<key) lo=mid+1;
+			else hi=mid;
+		}
+		if (lo==n || edges[lo].no!=key) goto release;
+		edges[i].parent=lo;
+	}
+	for (int i=0; i<n; i++) {
+		int j=i;
+		while (j>=0 && !edges[j].state) {
+			edges[j].state=1;
+			j=edges[j].parent;
+		}
+		if (j>=0 && edges[j].state==1) goto release;
+		for (j=i; j>=0 && edges[j].state==1; j=edges[j].parent) edges[j].state=2;
+	}
+	ok=1;
+release:
+	free(edges);
+out:
+	sqlite3_finalize(st);
+	if (!ok) set_err("Invalid or unreadable LiveArea layout (page, slot, folder link or ID)");
+	return ok;
+}
+
+int db_validate(const char *path)
+{
+	sqlite3 *db = db_open(path);
+	if (!db) return -1;
+	int ok = integrity_ok(db) && layout_ok(db);
+	sqlite3_close(db);
+	return ok ? 0 : -1;
 }
 
 typedef struct { sqlite3_int64 rowid, pageId; int nested, pos; char title[TITLE_MAX]; } row_t;
@@ -392,13 +483,21 @@ int db_fix_titleids(const char *path, int *changed, db_log_t log)
 	sqlite3 *db = db_open(path);
 	if (!db) return -1;
 	unsigned char *used = calloc(FLDR_MAX / 8 + 1, 1);
-	row_t *rows = calloc(MAX_ROWS, sizeof(row_t));
+	int capacity = 0;
+	row_t *rows = NULL;
+	if (layout_ok(db) && !query_int(db,"SELECT count(*) FROM tbl_appinfo_icon WHERE icon0Type=7",&capacity) && capacity>=0)
+		rows = calloc(capacity ? capacity : 1, sizeof(row_t));
+
 	int n = 0, ret = -1;
 	sqlite3_stmt *st = NULL;
-	if (!used || !rows) { set_err(TR("out of memory", "bellek yetersiz")); goto out; }
+	if (!used || !rows) { if (!err_buf[0]) set_err(TR("out of memory", "bellek yetersiz")); goto out; }
 
-	mark_from(db, used, "SELECT titleId FROM tbl_appinfo_icon WHERE titleId LIKE 'FLDR%'");
-	mark_from(db, used, "SELECT titleId FROM tbl_appinfo WHERE titleId LIKE 'FLDR%'");
+	int metadata;
+	if (query_int(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='tbl_appinfo'", &metadata) ||
+	    mark_from(db, used, "SELECT titleId FROM tbl_appinfo_icon WHERE titleId LIKE 'FLDR%'") ||
+	    (metadata && mark_from(db, used, "SELECT titleId FROM tbl_appinfo WHERE titleId LIKE 'FLDR%'"))) {
+		set_err("Incomplete titleId scan"); goto out;
+	}
 
 	if (sqlite3_prepare_v2(db, "SELECT rowid, title, pageId, pageId IN " FOLDER_PAGES
 	                       " FROM tbl_appinfo_icon WHERE icon0Type = 7 AND " NO_TID
@@ -406,7 +505,8 @@ int db_fix_titleids(const char *path, int *changed, db_log_t log)
 		set_err(TR("SQL error: %s", "SQL hatası: %s"), sqlite3_errmsg(db));
 		goto out;
 	}
-	while (sqlite3_step(st) == SQLITE_ROW && n < MAX_ROWS) {
+	int rc;
+	while ((rc = sqlite3_step(st)) == SQLITE_ROW && n < capacity) {
 		rows[n].rowid = sqlite3_column_int64(st, 0);
 		copy_title(rows[n].title, sqlite3_column_text(st, 1));
 		rows[n].pageId = sqlite3_column_int64(st, 2);
@@ -414,6 +514,7 @@ int db_fix_titleids(const char *path, int *changed, db_log_t log)
 		n++;
 	}
 	sqlite3_finalize(st); st = NULL;
+	if (rc != SQLITE_DONE) { set_err("Incomplete folder scan"); goto out; }
 	if (n == 0) { ret = 0; goto out; }
 
 	if (exec_sql(db, "BEGIN") < 0) goto out;
@@ -431,9 +532,9 @@ int db_fix_titleids(const char *path, int *changed, db_log_t log)
 		snprintf(tid, sizeof(tid), "FLDR%05d", next % FLDR_MAX);
 		used[next / 8] |= (unsigned char)(1u << (next % 8));
 		sqlite3_reset(st);
-		sqlite3_bind_text(st, 1, tid, -1, SQLITE_TRANSIENT);
-		sqlite3_bind_int64(st, 2, rows[i].rowid);
-		if (sqlite3_step(st) != SQLITE_DONE || sqlite3_changes(db) != 1) {
+		if (sqlite3_bind_text(st, 1, tid, -1, SQLITE_TRANSIENT) != SQLITE_OK ||
+		    sqlite3_bind_int64(st, 2, rows[i].rowid) != SQLITE_OK ||
+		    sqlite3_step(st) != SQLITE_DONE || sqlite3_changes(db) != 1) {
 			set_err(TR("cannot write titleId (%d): %s", "titleId yazılamadı (%d): %s"), sqlite3_extended_errcode(db), sqlite3_errmsg(db));
 			break;
 		}
@@ -443,8 +544,8 @@ int db_fix_titleids(const char *path, int *changed, db_log_t log)
 	}
 	sqlite3_finalize(st); st = NULL;
 	if (*changed != n) { exec_sql(db, "ROLLBACK"); *changed = 0; goto out; }
-	if (exec_sql(db, "COMMIT") < 0) { exec_sql(db, "ROLLBACK"); *changed = 0; goto out; }
-	ret = integrity_ok(db) ? 0 : -1;
+	if (!integrity_ok(db) || !layout_ok(db) || exec_sql(db, "COMMIT") < 0) { exec_sql(db, "ROLLBACK"); *changed = 0; goto out; }
+	ret = 0;
 out:
 	if (st) sqlite3_finalize(st);
 	free(used);
@@ -517,7 +618,7 @@ static int ic_erase(unsigned char *img, int len, unsigned before, unsigned gone)
 	static const unsigned char head[] = {'D', 'D', 'S', ' ', 124, 0, 0, 0};
 	unsigned seen = 0;
 	if (!gone || len < IC_SIZE || memcmp(img, head, sizeof(head)) != 0 || memcmp(img + 84, "DXT5", 4) != 0 ||
-	    img[12] != 128 || img[13] || img[16] != 128 || img[17]) return 0;
+	    img[12] != 128 || img[13] || img[14] || img[15] || img[16] != 128 || img[17] || img[18] || img[19]) return 0;
 	for (int i = 0; i < IC_BLOCKS * IC_BLOCKS; i++) {
 		int s = ic_slot(i % IC_BLOCKS, i / IC_BLOCKS);
 		if (!ic_visible(img + IC_HEAD + i * 16)) continue;
@@ -561,9 +662,8 @@ static void fix_folder_image(sqlite3 *db, sqlite3_int64 page, unsigned gone)
 	sqlite3_finalize(st); st = NULL;
 	if (img && ic_erase(img, len, left | gone, gone) &&
 	    sqlite3_prepare_v2(db, "UPDATE tbl_appinfo_icon SET reserved05 = ? WHERE rowid = ?", -1, &st, NULL) == SQLITE_OK) {
-		sqlite3_bind_blob(st, 1, img, len, SQLITE_TRANSIENT);
-		sqlite3_bind_int64(st, 2, rowid);
-		sqlite3_step(st);
+		if (sqlite3_bind_blob(st, 1, img, len, SQLITE_TRANSIENT)==SQLITE_OK &&
+		    sqlite3_bind_int64(st, 2, rowid)==SQLITE_OK) sqlite3_step(st);
 		sqlite3_finalize(st);
 	}
 	free(img);
@@ -574,11 +674,15 @@ int db_unnest_all(const char *path, int *moved, db_log_t log)
 	*moved = 0;
 	sqlite3 *db = db_open(path);
 	if (!db) return -1;
-	row_t *rows = calloc(MAX_ROWS, sizeof(row_t));
-	mpage_t pg[MAX_PAGES]; int npg = 0;
+	int capacity = 0;
+	row_t *rows = NULL;
+	if (layout_ok(db) && !query_int(db,"SELECT count(*) FROM tbl_appinfo_icon WHERE icon0Type=7",&capacity) && capacity>=0)
+		rows = calloc(capacity ? capacity : 1, sizeof(row_t));
+
+	mpage_t *pg=NULL; int npg = 0;
 	sqlite3_stmt *st = NULL;
 	int n = 0, ret = -1;
-	if (!rows) { set_err(TR("out of memory", "bellek yetersiz")); goto out; }
+	if (!rows) { if (!err_buf[0]) set_err(TR("out of memory", "bellek yetersiz")); goto out; }
 
 	if (sqlite3_prepare_v2(db, "SELECT rowid, title, pageId, pos FROM tbl_appinfo_icon "
 	                       "WHERE icon0Type = 7 AND pageId IN " FOLDER_PAGES
@@ -586,7 +690,8 @@ int db_unnest_all(const char *path, int *moved, db_log_t log)
 		set_err(TR("SQL error: %s", "SQL hatası: %s"), sqlite3_errmsg(db));
 		goto out;
 	}
-	while (sqlite3_step(st) == SQLITE_ROW && n < MAX_ROWS) {
+	int rc;
+	while ((rc = sqlite3_step(st)) == SQLITE_ROW && n < capacity) {
 		rows[n].rowid = sqlite3_column_int64(st, 0);
 		copy_title(rows[n].title, sqlite3_column_text(st, 1));
 		rows[n].pageId = sqlite3_column_int64(st, 2);
@@ -594,9 +699,10 @@ int db_unnest_all(const char *path, int *moved, db_log_t log)
 		n++;
 	}
 	sqlite3_finalize(st); st = NULL;
+	if (rc != SQLITE_DONE) { set_err("Incomplete folder scan"); goto out; }
 	if (n == 0) { ret = 0; goto out; }
 
-	if (load_main_pages(db, pg, &npg) < 0) goto out;
+	if (load_main_pages(db, &pg, &npg) < 0) goto out;
 	if (npg == 0) { set_err(TR("no home screen page found", "ana menü sayfası bulunamadı")); goto out; }
 	int nfree = count_free(pg, npg);
 	if (nfree < n) {
@@ -616,10 +722,10 @@ int db_unnest_all(const char *path, int *moved, db_log_t log)
 		goto out;
 	}
 	for (int i = 0; i < n; i++) {
-		/* Ust klasorun bulundugu ana sayfadan basla (en fazla 4 seviye yukari) */
+		/* Ust klasorun bulundugu ana sayfadan basla */
 		int start = 0;
 		sqlite3_int64 page = rows[i].pageId, up;
-		for (int d = 0; d < 4 && owner_page(db, page, &up); d++) {
+		for (int d = 0; d < capacity && owner_page(db, page, &up); d++) {
 			page = up;
 			int found = -1;
 			for (int k = 0; k < npg; k++) if (pg[k].pageId == page) { found = k; break; }
@@ -633,10 +739,10 @@ int db_unnest_all(const char *path, int *moved, db_log_t log)
 		}
 		if (tp < 0) { set_err(TR("no free slot found", "boş yer bulunamadı")); break; }
 		sqlite3_reset(st);
-		sqlite3_bind_int64(st, 1, pg[tp].pageId);
-		sqlite3_bind_int(st, 2, tpos);
-		sqlite3_bind_int64(st, 3, rows[i].rowid);
-		if (sqlite3_step(st) != SQLITE_DONE || sqlite3_changes(db) != 1) {
+		if (sqlite3_bind_int64(st, 1, pg[tp].pageId) != SQLITE_OK ||
+		    sqlite3_bind_int(st, 2, tpos) != SQLITE_OK ||
+		    sqlite3_bind_int64(st, 3, rows[i].rowid) != SQLITE_OK ||
+		    sqlite3_step(st) != SQLITE_DONE || sqlite3_changes(db) != 1) {
 			set_err(TR("cannot move folder (%d): %s", "klasör taşınamadı (%d): %s"), sqlite3_extended_errcode(db), sqlite3_errmsg(db));
 			break;
 		}
@@ -654,10 +760,11 @@ int db_unnest_all(const char *path, int *moved, db_log_t log)
 			if (rows[i].pos >= 0 && rows[i].pos < 10) gone |= 1u << rows[i].pos;
 		fix_folder_image(db, page, gone);
 	}
-	if (exec_sql(db, "COMMIT") < 0) { exec_sql(db, "ROLLBACK"); *moved = 0; goto out; }
-	ret = integrity_ok(db) ? 0 : -1;
+	if (!integrity_ok(db) || !layout_ok(db) || exec_sql(db, "COMMIT") < 0) { exec_sql(db, "ROLLBACK"); *moved = 0; goto out; }
+	ret = 0;
 out:
 	if (st) sqlite3_finalize(st);
+	free(pg);
 	free(rows);
 	sqlite3_close(db);
 	return ret;
@@ -696,9 +803,9 @@ int db_clear_titleids(const char *path, int *cleared, db_log_t log)
 		*cleared = 0;
 		goto out;
 	}
-	if (exec_sql(db, "COMMIT") < 0) { exec_sql(db, "ROLLBACK"); *cleared = 0; goto out; }
+	if (!integrity_ok(db) || !layout_ok(db) || exec_sql(db, "COMMIT") < 0) { exec_sql(db, "ROLLBACK"); *cleared = 0; goto out; }
 	(void)log;
-	ret = integrity_ok(db) ? 0 : -1;
+	ret = 0;
 out:
 	sqlite3_close(db);
 	return ret;

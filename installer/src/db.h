@@ -27,6 +27,7 @@ void db_set_vfs(const char *name);
 /* Hata mesaji (son basarisiz cagri) */
 const char *db_error(void);
 
+int db_validate(const char *path);
 int db_stats(const char *path, db_stats_t *st);
 
 /* Ana ekrandaki uygulama sayisi (klasorler haric) ve a'da olup b'de olmayan

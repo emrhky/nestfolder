@@ -113,4 +113,7 @@ check "config sil"       "<<END has=0 inmain=0" "$T/test_main" cfgdel c2.txt
 "$T/test_main" cfgadd "$T/c1b.txt" | sed -n '2,/<<END/p' | sed '$d' > "$T/c1c.txt"
 if cmp -s "$T/c1b.txt" "$T/c1c.txt"; then echo "ok    config tekrar ekleme degistirmiyor"; else echo "FAIL  config tekrar ekleme"; fail=1; fi
 
+python3 regression.py "$T/test_main" || fail=1
+gcc -O1 -Wall -Wextra -o "$T/replace" replace.c
+"$T/replace" || fail=1
 exit $fail

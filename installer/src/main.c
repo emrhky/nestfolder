@@ -1,5 +1,5 @@
 /*
- * nestfolder kurulum uygulamasi (VPK) - 1.1.1
+ * nestfolder kurulum uygulamasi (VPK) - 1.1.2
  *
  * Dil: Vita sistem dili Turkce ise Turkce, degilse Ingilizce (lang.h).
  * Onay/geri tuslari sistemin "Enter" ayarina gore (X ya da O).
@@ -54,8 +54,8 @@
 #include "vfs_sceio.h"
 #include "vsqlite.h"
 
-#define APP_VERSION    "1.1.1"
-#define PLUGIN_VERSION "1.1.1"
+#define APP_VERSION    "1.1.2"
+#define PLUGIN_VERSION "1.1.2"
 
 int g_tr;   /* lang.h */
 
@@ -114,7 +114,7 @@ static void fb_init(void)
 {
 	SceUID blk = sceKernelAllocMemBlock("fb", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW,
 	                                    0x200000, NULL);
-	sceKernelGetMemBlockBase(blk, (void **)&fb);
+	if (blk < 0 || sceKernelGetMemBlockBase(blk, (void **)&fb) < 0 || !fb) sceKernelExitProcess(1);
 	SceDisplayFrameBuf f;
 	memset(&f, 0, sizeof(f));
 	f.size = sizeof(f);
@@ -396,7 +396,7 @@ static char *read_text(const char *path)
 	if (!b) { sceIoClose(fd); return NULL; }
 	int n = sceIoRead(fd, b, (SceSize)size);
 	sceIoClose(fd);
-	if (n != (int)size) { free(b); return NULL; }
+	if (n != (int)size || memchr(b, 0, (size_t)size)) { free(b); return NULL; }
 	b[size] = 0;
 	return b;
 }
@@ -422,71 +422,30 @@ static int same_content(const char *path, const void *data, int len)
 /* Yedegin tamamlandi isareti: yarim yazilirsa silinir, tam yedek sanilmasin */
 static int write_mark(const char *path, const char *text)
 {
-	if (write_all(path, text, (int)strlen(text)) == 0) return 0;
+	if (write_all(path, text, (int)strlen(text)) == 0 &&
+	    same_content(path,text,(int)strlen(text)) && sceIoSync("ux0:",0)>=0) return 0;
 	sceIoRemove(path);
 	return -1;
 }
 
 /* Metin dosyasini guvenli degistir: tmp'ye yaz, dogrula, eskisini .old
  * yapip tmp'yi yerine koy. Basarisizlikta eskisini geri koyar. */
-static int replace_text(const char *path, const char *text)
-{
-	char tmp[96], old[96];
-	int len = (int)strlen(text);
-	snprintf(tmp, sizeof(tmp), "%s.nest_tmp", path);
-	snprintf(old, sizeof(old), "%s.nest_old", path);
-	sceIoRemove(tmp);
-	if (write_all(tmp, text, len) < 0 || !same_content(tmp, text, len)) { sceIoRemove(tmp); return -1; }
-	int had = exists(path);
-	sceIoRemove(old);
-	if (had && sceIoRename(path, old) < 0) { sceIoRemove(tmp); return -1; }
-	if (sceIoRename(tmp, path) < 0) {
-		if (had) sceIoRename(old, path);
-		sceIoRemove(tmp);
-		return -1;
-	}
-	sceIoRemove(old);
-	return same_content(path, text, len) ? 0 : -1;
-}
+#include "replace.h"
 
-/* Ikili dosyayi guvenli degistir (eklenti dosyasi) */
-static int replace_binary(const char *src, const char *dst)
-{
-	char tmp[96], old[96];
-	fsum_t a, b;
-	snprintf(tmp, sizeof(tmp), "%s.nest_tmp", dst);
-	snprintf(old, sizeof(old), "%s.nest_old", dst);
-	sceIoRemove(tmp);
-	if (copy_verified(src, tmp, &a) < 0) { sceIoRemove(tmp); return -1; }
-	int had = exists(dst);
-	sceIoRemove(old);
-	if (had && sceIoRename(dst, old) < 0) { sceIoRemove(tmp); return -1; }
-	if (sceIoRename(tmp, dst) < 0) {
-		if (had) sceIoRename(old, dst);
-		sceIoRemove(tmp);
-		return -1;
-	}
-	sceIoRemove(old);
-	return (file_sum(dst, &b) == 0 && sum_eq(&a, &b)) ? 0 : -1;
-}
-
-/* ===================================================================
- *  app.db: anlik kopya ve geri yazma
- * =================================================================== */
 static fsum_t orig_sum;   /* calisma kopyasi alinirken canli app.db */
 
 /* Shell app.db'ye yazarken (sicak gunluk) bekle. -1: hala yaziyor; -2: WAL */
 static int wait_db_idle(void)
 {
-	static const uint8_t magic[8] = {0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7};
-	if (exists(LIVE_DB "-wal")) return -2;
+	if (exists(LIVE_DB "-wal") || exists(LIVE_DB "-shm") || exists(LIVE_DB "-err")) return -2;
 	for (int t = 0; t < 30; t++) {
 		uint8_t hdr[8];
 		SceUID fd = sceIoOpen(LIVE_DB "-journal", SCE_O_RDONLY, 0);
-		if (fd < 0) return 0;
+		if (fd < 0) return exists(LIVE_DB "-journal") ? -1 : 0;
 		int n = sceIoRead(fd, hdr, 8);
 		sceIoClose(fd);
-		if (n < 8 || memcmp(hdr, magic, 8) != 0) return 0;
+		if (n < 0) return -1;
+		if (!n || (n == 8 && !memcmp(hdr, (uint8_t[8]){0}, 8))) return 0;
 		sceKernelDelayThread(100 * 1000);
 	}
 	return -1;
@@ -495,33 +454,19 @@ static int wait_db_idle(void)
 static int snapshot_live(void)
 {
 	int w = wait_db_idle();
-	if (w == -2) { LOGE(TR("app.db-wal found; unexpected state, nothing done.", "app.db-wal bulundu; beklenmeyen durum, işlem yapılmadı.")); return -1; }
+	if (w == -2) { LOGE(TR("Database sidecar found. No changes made.", "app.db-wal bulundu; beklenmeyen durum, işlem yapılmadı.")); return -1; }
 	if (w < 0) { LOGE(TR("Shell has not finished writing app.db, try again shortly.", "Shell app.db'ye yazmayı bitirmedi, biraz sonra tekrar dene.")); return -1; }
 	sceIoRemove(WORK_DB "-journal");
 	if (copy_verified(LIVE_DB, ORIG_DB, &orig_sum) < 0) {
 		LOGE(TR("Cannot copy app.db (%s).", "app.db kopyalanamadı (%s)."), LIVE_DB);
 		return -1;
 	}
-	if (copy_file(ORIG_DB, WORK_DB) < 0) {
+	if (wait_db_idle() || copy_verified(ORIG_DB, WORK_DB, NULL) < 0) {
 		LOGE(TR("Cannot create the working copy.", "Çalışma kopyası oluşturulamadı."));
 		return -1;
 	}
 	return 0;
 }
-
-static int write_live_db(const char *src, const fsum_t *want)
-{
-	for (int t = 0; t < 2; t++) {
-		fsum_t got;
-		if (copy_file(src, LIVE_DB) == 0 && file_sum(LIVE_DB, &got) == 0 && sum_eq(&got, want))
-			return 0;
-	}
-	return -1;
-}
-
-/* Yazilan app.db; yeniden baslatmadan hemen once son kez denetlenir */
-static const char *live_src;
-static fsum_t live_want;
 
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
 
@@ -532,13 +477,14 @@ static int bump_counter(const char *path, const char *live)
 	uint8_t a[4], b[4];      /* a: canli dosya; okunamiyorsa 0 */
 	int ok = 0;
 	SceUID fl = sceIoOpen(live, SCE_O_RDONLY, 0), fd = sceIoOpen(path, SCE_O_RDWR, 0);
-	if (fl < 0 || sceIoLseek(fl, 24, SCE_SEEK_SET) != 24 || sceIoRead(fl, a, 4) != 4) memset(a, 0, 4);
+	if (fl < 0 || sceIoLseek(fl, 24, SCE_SEEK_SET) != 24 || sceIoRead(fl, a, 4) != 4) goto done;
 	if (fd >= 0 && sceIoLseek(fd, 24, SCE_SEEK_SET) == 24 && sceIoRead(fd, b, 4) == 4) {
 		uint32_t n = (be32(a) > be32(b) ? be32(a) : be32(b)) + 64;
 		uint8_t w[4] = {(uint8_t)(n >> 24), (uint8_t)(n >> 16), (uint8_t)(n >> 8), (uint8_t)n};
 		ok = sceIoLseek(fd, 24, SCE_SEEK_SET) == 24 && sceIoWrite(fd, w, 4) == 4 &&
 		     sceIoLseek(fd, 92, SCE_SEEK_SET) == 92 && sceIoWrite(fd, w, 4) == 4;
 	}
+done:
 	if (fl >= 0) sceIoClose(fl);
 	if (fd >= 0 && sceIoClose(fd) < 0) ok = 0;
 	return ok ? 0 : -1;
@@ -548,51 +494,6 @@ static int bump_counter(const char *path, const char *live)
  * yazilmis dosyayi "bozuk" diye isaretleyebilir (app.db-err) ve acilista
  * app.db'yi silip bastan kurar; yarim kalan gunluk (app.db-journal) da eski
  * sayfalari geri yazar. Dogru dosya yerindeyken ikisi de silinir. */
-static void settle_live_db(void)
-{
-	fsum_t now;
-	if (!live_src) return;
-	for (int t = 0; t < 3; t++) {
-		if (file_sum(LIVE_DB, &now) < 0 || !sum_eq(&now, &live_want)) write_live_db(live_src, &live_want);
-		sceIoRemove(LIVE_DB "-journal");
-		sceIoRemove(LIVE_DB "-err");
-		sceIoSync("ur0:", 0);
-		if (file_sum(LIVE_DB, &now) == 0 && sum_eq(&now, &live_want) &&
-		    !exists(LIVE_DB "-journal") && !exists(LIVE_DB "-err")) return;
-	}
-}
-
-/* Canli app.db'yi src ile degistir. Basarisizlikta ORIG_DB geri yazilir. */
-static int commit_db(const char *src, int check_unchanged)
-{
-	fsum_t now, want;
-	int w = wait_db_idle();
-	if (w < 0) { LOGE(TR("Shell is writing app.db, write postponed. Try again.", "Shell app.db'ye yazıyor, yazma ertelendi. Tekrar dene.")); return -1; }
-	if (check_unchanged) {
-		if (file_sum(LIVE_DB, &now) < 0) { LOGE(TR("Cannot read app.db.", "app.db okunamadı.")); return -1; }
-		if (!sum_eq(&now, &orig_sum)) {
-			LOGE(TR("app.db changed in the meantime; nothing written. Run the operation again.",
-			        "app.db bu arada değişti; değişiklik yazılmadı. İşlemi tekrar çalıştır."));
-			return -1;
-		}
-	}
-	if (bump_counter(src, LIVE_DB) < 0) { LOGE(TR("Cannot prepare app.db; nothing written.", "app.db hazırlanamadı; hiçbir şey yazılmadı.")); return -1; }
-	if (file_sum(src, &want) < 0) { LOGE(TR("Cannot read the file to write: %s", "Yazılacak dosya okunamadı: %s"), src); return -1; }
-	if (write_live_db(src, &want) == 0) { live_src = src; live_want = want; return 0; }
-	LOGE(TR("Cannot write app.db, restoring the previous one...", "app.db yazılamadı, eski hali geri yükleniyor..."));
-	if (write_live_db(ORIG_DB, &orig_sum) == 0) {
-		sceIoRemove(LIVE_DB "-err");     /* bkz. settle_live_db */
-		LOGW(TR("Previous app.db restored.", "Eski app.db geri yüklendi."));
-	}
-	else LOGE(TR("Restore failed too! Copy %s to %s with VitaShell.",
-	             "Geri yükleme de başarısız! VitaShell ile %s dosyasını %s olarak kopyala."),
-	          FIRST_DB, LIVE_DB);
-	return -1;
-}
-
-/* ===================================================================
- *  Durum
- * =================================================================== */
 typedef struct {
 	int plugin;          /* 0 yok, 1 guncel, 2 farkli surum */
 	char ver[16];        /* kurulu eklentinin surumu ("?": bilinmiyor) */
@@ -685,7 +586,7 @@ static void migrate_old_dirs(void)
 				char a[128], b[128];
 				snprintf(a, sizeof(a), OLD_FIRST_DIR "/%s", files[i]);
 				snprintf(b, sizeof(b), FIRST_DIR "/%s", files[i]);
-				if (exists(a)) copy_verified(a, b, NULL);
+				if (exists(a) && copy_verified(a, b, NULL)<0) return;
 			}
 		}
 	}
@@ -697,10 +598,17 @@ static void migrate_old_dirs(void)
 
 static int first_backup(void)
 {
-	if (exists(FIRST_DONE)) return 0;
+	if (exists(FIRST_DONE)) {
+		char *info=read_text(FIRST_DONE);
+		int valid=info && exists(FIRST_DB) &&
+		    (strstr(info,"config_ur0=0") || (strstr(info,"config_ur0=1") && exists(FIRST_UR0))) &&
+		    (strstr(info,"config_ux0=0") || (strstr(info,"config_ux0=1") && exists(FIRST_UX0)));
+		free(info);
+		return valid ? 0 : -1;
+	}
 	mkdirs();
 	if (wait_db_idle() != 0) return -2;
-	if (copy_verified(LIVE_DB, FIRST_DB, NULL) < 0) return -1;
+	if (copy_verified(LIVE_DB, FIRST_DB, NULL) < 0 || wait_db_idle()) return -1;
 	int ur0 = exists(CFG_UR0), ux0 = exists(CFG_UX0);
 	sceIoRemove(FIRST_UR0);
 	sceIoRemove(FIRST_UX0);
@@ -721,7 +629,7 @@ static int update_backup(void)
 	sceIoRemove(UPD_UR0);
 	sceIoRemove(UPD_UX0);
 	int ur0 = exists(CFG_UR0), ux0 = exists(CFG_UX0);
-	if (wait_db_idle() != 0 || copy_verified(LIVE_DB, UPD_DB, NULL) < 0) return -1;
+	if (wait_db_idle() != 0 || copy_verified(LIVE_DB, UPD_DB, NULL) < 0 || wait_db_idle()) return -1;
 	if (copy_verified(PLUGIN_DST, UPD_PLUGIN, NULL) < 0) return -1;
 	if (ur0 && copy_verified(CFG_UR0, UPD_UR0, NULL) < 0) return -1;
 	if (ux0 && copy_verified(CFG_UX0, UPD_UX0, NULL) < 0) return -1;
@@ -738,9 +646,10 @@ static int update_backup(void)
  * =================================================================== */
 typedef struct {
 	const char *db_src;      /* canli app.db'ye yazilacak dosya (NULL: yok) */
-	int db_check;            /* yazmadan once canli dosya degismemis olmali */
 	const char *plugin_src;  /* PLUGIN_DST'ye kopyalanacak dosya (NULL: yok) */
 	int backup;              /* yazmadan once guncelleme yedegi al */
+	fsum_t cfg_before[2];
+	int cfg_had[2];
 	char *cfg_new[2];        /* [0] ur0, [1] ux0 icin yeni icerik */
 	int delete_plugin;
 	int nchanges;
@@ -760,12 +669,19 @@ static int plan_cfg(plan_t *p, int which, char *newtext, const char *oldtext)
 {
 	if (!newtext) { LOGE(TR("Out of memory.", "Bellek yetersiz.")); return -1; }
 	if (oldtext && strcmp(newtext, oldtext) == 0) { free(newtext); return 0; }
+	p->cfg_had[which] = oldtext != NULL;
+	if (oldtext && (file_sum(cfg_paths[which],&p->cfg_before[which])<0 ||
+	    !same_content(cfg_paths[which],oldtext,(int)strlen(oldtext)))) {
+		free(newtext);
+		LOGE("Config changed. Retry.");
+		return -1;
+	}
 	p->cfg_new[which] = newtext;
 	p->nchanges++;
 	return 0;
 }
 
-/* 0: tamam; -1: durdu, app.db degismedi; -2: app.db yazildiktan sonra durdu */
+/* Stage all files, then publish in dependency order. */
 static int execute_plan(plan_t *p)
 {
 	sceShellUtilLock(SCE_SHELL_UTIL_LOCK_TYPE_PS_BTN | SCE_SHELL_UTIL_LOCK_TYPE_POWEROFF_MENU);
@@ -779,28 +695,59 @@ static int execute_plan(plan_t *p)
 		}
 		LOGOK(TR("Backup: %s", "Yedek: %s"), UPD_DIR);
 	}
-	if (p->db_src) {
-		LOG(TR("Writing app.db...", "app.db yazılıyor..."));
-		if (commit_db(p->db_src, p->db_check) < 0) goto out;
-		LOGOK(TR("app.db written and verified.", "app.db yazıldı ve doğrulandı."));
-		r = -2;
-	}
+	change_t changes[4] = {0};
+	int count=0, applied=0;
 	if (p->plugin_src) {
-		sceIoMkdir("ur0:tai", 0777);
-		if (replace_binary(p->plugin_src, PLUGIN_DST) < 0) { LOGE(TR("Cannot copy plugin: %s", "Eklenti kopyalanamadı: %s"), PLUGIN_DST); goto out; }
-		LOGOK(TR("Plugin copied: %s", "Eklenti kopyalandı: %s"), PLUGIN_DST);
+		sceIoMkdir("ur0:tai",0777);
+		if (stage(&changes[count++],PLUGIN_DST,p->plugin_src,NULL)<0) goto abort;
 	}
-	for (int i = 0; i < 2; i++) {
+	for (int i=0;i<2;i++) {
 		if (!p->cfg_new[i]) continue;
-		if (replace_text(cfg_paths[i], p->cfg_new[i]) < 0) { LOGE(TR("Cannot write %s.", "%s yazılamadı."), cfg_paths[i]); goto out; }
-		LOGOK(TR("%s updated.", "%s güncellendi."), cfg_paths[i]);
+		change_t *c=&changes[count++];
+		if (stage(c,cfg_paths[i],NULL,p->cfg_new[i])<0 || c->had!=p->cfg_had[i] ||
+		    (c->had && !sum_eq(&c->before,&p->cfg_before[i]))) goto abort;
 	}
+	if (p->db_src) {
+		change_t *c=&changes[count++];
+		if (wait_db_idle() || db_validate(p->db_src)<0 || bump_counter(p->db_src,LIVE_DB)<0 ||
+		    stage(c,LIVE_DB,p->db_src,NULL)<0 || !c->had || !sum_eq(&c->before,&orig_sum)) goto abort;
+	}
+	/* Flatten before disabling the plugin. On installation, publish the plugin first. */
+	if (p->db_src && count>1 && !p->plugin_src &&
+	    (p->delete_plugin || (p->cfg_new[0] && !cfg_plugin_in_main(p->cfg_new[0])) ||
+	     (p->cfg_new[1] && !cfg_plugin_in_main(p->cfg_new[1])))) {
+		change_t db=changes[count-1];
+		memmove(changes+1,changes,(count-1)*sizeof(*changes));
+		changes[0]=db;
+	}
+	if (sceIoSync("ur0:",0)<0 || sceIoSync("ux0:",0)<0) goto abort;
+	while (applied<count) {
+		change_t *c=&changes[applied];
+		if (!strcmp(c->dst,LIVE_DB) && wait_db_idle()) goto abort;
+		applied++;
+		if (publish(c)<0) goto abort;
+	}
+	if (sceIoSync("ur0:",0)<0 || sceIoSync("ux0:",0)<0) goto abort;
+	for (int i=0;i<count;i++)
+		if (changes[i].saved && sceIoRemove(changes[i].old)<0)
+			LOGW("Check retained backup %s",changes[i].old);
 	if (p->delete_plugin && exists(PLUGIN_DST)) {
 		if (sceIoRemove(PLUGIN_DST) < 0) LOGW(TR("Cannot delete %s (harmless: it is no longer loaded).",
 		                                         "%s silinemedi (zararsız: artık yüklenmiyor)."), PLUGIN_DST);
 		else LOGOK(TR("%s deleted.", "%s silindi."), PLUGIN_DST);
 	}
 	r = 0;
+	goto out;
+abort:
+	LOGE("Write failed or files changed. Rolling back.");
+	while (applied) {
+		change_t *c=&changes[--applied];
+		if ((c->saved || c->published) && rollback(c)<0)
+			LOGE("Recovery required. Check %s and %s",c->dst,c->old);
+	}
+	for (int i=0;i<count;i++) if (changes[i].tmp[0]) sceIoRemove(changes[i].tmp);
+	sceIoSync("ur0:",0);
+	sceIoSync("ux0:",0);
 out:
 	sceShellUtilUnlock(SCE_SHELL_UTIL_LOCK_TYPE_PS_BTN | SCE_SHELL_UTIL_LOCK_TYPE_POWEROFF_MENU);
 	return r;
@@ -838,7 +785,7 @@ static void reboot_now(void)
 	sceKernelDelayThread(800 * 1000);
 	sceIoSync("ux0:", 0);
 	sceIoSync("ur0:", 0);
-	settle_live_db();     /* en son: ardindan bekleme yok */
+     /* en son: ardindan bekleme yok */
 	scePowerRequestColdReset();
 	for (;;) sceKernelDelayThread(1000 * 1000);
 }
@@ -853,20 +800,7 @@ static void finish(plan_t *p, int failed)
 		LOGOK(TR("No changes needed; no restart.", "Değişiklik gerekmiyor; yeniden başlatma yok."));
 	} else if (countdown()) {
 		int r = execute_plan(p);
-		if (r == -2) {
-			/* Shell bellekteki eski duzenle calisiyor: yeni app.db'nin ustune
-			 * yazmadan yeniden baslat */
-			LOGE(TR("Not everything could be written. app.db did change, so the Vita must restart. "
-			        "Afterwards open this app and run the operation again.",
-			        "Her şey yazılamadı. app.db değiştiği için Vita yeniden başlatılmalı. "
-			        "Sonra bu uygulamayı açıp işlemi tekrar çalıştır."));
-			char h[64];
-			snprintf(h, sizeof(h), TR("%s / %s: restart", "%s / %s: yeniden başlat"), K_OK, K_BACK);
-			draw_help(h);
-			sceShellUtilLock(SCE_SHELL_UTIL_LOCK_TYPE_PS_BTN | SCE_SHELL_UTIL_LOCK_TYPE_POWEROFF_MENU);
-			wait_buttons(BTN_OK | BTN_BACK);
-		}
-		if (r != -1) { plan_free(p); reboot_now(); }
+		if (r == 0) { plan_free(p); reboot_now(); }
 		LOGE(TR("Operation stopped halfway; the Vita was not restarted.", "İşlem yarıda kaldı; Vita yeniden başlatılmadı."));
 	}
 	plan_free(p);
@@ -887,17 +821,12 @@ static int prepare_repair(plan_t *p)
 {
 	int n = 0;
 	if (db_repair_indexes(WORK_DB, &n, db_log) < 0) {
-		LOGW(TR("app.db check: %s", "app.db kontrolü: %s"), db_error());
-		if (copy_file(ORIG_DB, WORK_DB) < 0) {
-			LOGE(TR("Cannot create the working copy.", "Çalışma kopyası oluşturulamadı."));
-			return -1;
-		}
-		return 0;
+		LOGE("app.db check: %s",db_error());
+		return -1;
 	}
 	if (n) {
 		LOGOK(TR("%d damaged index(es) in app.db repaired.", "app.db'deki %d bozuk dizin onarıldı."), n);
 		p->db_src = WORK_DB;
-		p->db_check = 1;
 		p->nchanges++;
 	}
 	return 0;
@@ -914,7 +843,6 @@ static int prepare_titleids(plan_t *p)
 	if (changed) {
 		LOGOK(TR("titleId assigned to %d folder(s).", "%d klasöre titleId verildi."), changed);
 		p->db_src = WORK_DB;
-		p->db_check = 1;
 		p->nchanges++;
 	} else {
 		LOG(TR("No folder without a titleId.", "titleId'si boş klasör yok."));
@@ -952,6 +880,7 @@ static void op_install(void)
 	                  : TR("%s: line already present.", "%s: satır zaten var."), cfg_paths[ai]);
 	free(t);
 	char *o = read_text(cfg_paths[1 - ai]);
+	if (!o && exists(cfg_paths[1-ai])) { LOGE("Cannot read config"); finish(&p,1); return; }
 	if (o && cfg_has_plugin(o)) {
 		if (plan_cfg(&p, 1 - ai, cfg_remove_plugin(o), o) < 0) { free(o); finish(&p, 1); return; }
 		LOG(TR("%s: unused plugin line will be removed.", "%s: kullanılmayan eklenti satırı temizlenecek."), cfg_paths[1 - ai]);
@@ -998,12 +927,12 @@ static void op_uninstall(void)
 		         "Eklentinin verdiği titleId'ler temizlenecek (%d klasör)."), cleared);
 	if (moved || cleared) {
 		p.db_src = WORK_DB;
-		p.db_check = 1;
 		p.nchanges++;
 	}
 
 	for (int i = 0; i < 2; i++) {
 		char *t = read_text(cfg_paths[i]);
+		if (!t && exists(cfg_paths[i])) { LOGE("Cannot read config"); finish(&p,1); return; }
 		if (t && cfg_has_plugin(t)) {
 			if (plan_cfg(&p, i, cfg_remove_plugin(t), t) < 0) { free(t); finish(&p, 1); return; }
 			LOG(TR("%s: plugin line will be removed.", "%s: eklenti satırı silinecek."), cfg_paths[i]);
@@ -1038,8 +967,8 @@ static void op_previous(void)
 	finish(&p, 0);
 }
 
-/* WORK_DB'deki yedegi yazilmaya hazirla. strict: canli app.db okunamiyorsa vazgec */
-static int prepare_restore(plan_t *p, int strict)
+/* WORK_DB'deki yedegi yazilmaya hazirla */
+static int prepare_restore(plan_t *p)
 {
 	int n = 0;
 	if (db_repair_indexes(WORK_DB, &n, db_log) < 0) {
@@ -1047,13 +976,17 @@ static int prepare_restore(plan_t *p, int strict)
 		return -1;
 	}
 	if (db_adopt_system(WORK_DB, ORIG_DB) < 0) {
-		if (strict) {
-			LOGE(TR("The backup cannot be matched to this system: %s", "Yedek bu sisteme uydurulamadı: %s"), db_error());
-			return -1;
-		}
-		LOGW(TR("Current app.db is unreadable; the backup is used as it is.",
-		        "Şu anki app.db okunamıyor; yedek olduğu gibi kullanılacak."));
+		LOGE("Cannot match backup: %s",db_error());
+		return -1;
 	}
+	if (db_missing_apps(ORIG_DB,WORK_DB)!=0 || db_missing_apps(WORK_DB,ORIG_DB)!=0) {
+		LOGE("App lists differ or cannot be verified. Restore cancelled.");
+		return -1;
+	}
+	db_stats_t stats;
+	int fixed;
+	if (db_stats(WORK_DB,&stats)<0 ||
+	    (stats.nested_no_tid && db_fix_titleids(WORK_DB,&fixed,db_log)<0)) return -1;
 	p->db_src = WORK_DB;
 	p->nchanges++;
 	return 0;
@@ -1085,8 +1018,7 @@ static void op_restore_update(void)
 	if (sum_eq(&a, &orig_sum)) {
 		LOG(TR("app.db is the same as the backup.", "app.db yedekle aynı."));
 	} else {
-		if (prepare_restore(&p, 1) < 0) { finish(&p, 1); return; }
-		p.db_check = 1;
+		if (prepare_restore(&p) < 0) { finish(&p, 1); return; }
 		LOG(TR("app.db will be restored from %s.", "app.db şuradan geri yüklenecek: %s"), UPD_DB);
 	}
 	finish(&p, 0);
@@ -1148,18 +1080,22 @@ static void op_layout_save(int i)
 		wait_back();
 		return;
 	}
-	sceIoRemove(info);
 	memset(&d, 0, sizeof(d));
 	sceRtcGetCurrentClockLocalTime(&d);
 	snprintf(text, sizeof(text), "when=%04d-%02d-%02d %02d:%02d\napps=%d\nfolders=%d\n",
 	         d.year, d.month, d.day, d.hour, d.minute, apps, st.folders);
-	if (exists(info) || copy_verified(WORK_DB, db, NULL) < 0 || write_all(info, text, (int)strlen(text)) < 0) {
-		sceIoRemove(info);
-		LOGE(TR("Could not save. Check free space on ux0:. This slot is now empty.",
-		        "Kaydedilemedi. ux0: boş alanını kontrol et. Bu yuva artık boş."));
+	change_t files[2] = {0};
+	if (db_validate(WORK_DB)<0 || stage(&files[0],db,WORK_DB,NULL)<0 ||
+	    stage(&files[1],info,NULL,text)<0 || publish(&files[0])<0 ||
+	    publish(&files[1])<0 || sceIoSync("ux0:",0)<0) {
+		for (int j=1;j>=0;j--)
+			if ((files[j].saved || files[j].published) && rollback(&files[j])<0)
+				LOGE("Check %s",files[j].old);
+		LOGE("Layout save failed.");
 		wait_back();
 		return;
 	}
+	for (int j=0;j<2;j++) if (files[j].saved) sceIoRemove(files[j].old);
 	LOGOK(TR("Layout saved to slot %d (%d apps, %d folders).", "Düzen %d. yuvaya kaydedildi (%d uygulama, %d klasör)."),
 	      i + 1, apps, st.folders);
 	wait_back();
@@ -1191,8 +1127,7 @@ static void op_layout_restore(int i)
 	if (sum_eq(&a, &orig_sum)) {
 		LOG(TR("app.db is the same as the saved layout.", "app.db kayıtlı düzenle aynı."));
 	} else {
-		if (prepare_restore(&p, 1) < 0) { finish(&p, 1); return; }
-		p.db_check = 1;
+		if (prepare_restore(&p) < 0) { finish(&p, 1); return; }
 		LOG(TR("app.db will be restored from slot %d.", "app.db, %d. yuvadan geri yüklenecek."), i + 1);
 	}
 	finish(&p, 0);
@@ -1206,6 +1141,9 @@ static void op_restore(void)
 
 	if (!exists(FIRST_DONE) || !exists(FIRST_DB)) { LOGE(TR("First backup not found (%s).", "İlk yedek bulunamadı (%s)."), FIRST_DIR); finish(&p, 1); return; }
 	char *info = read_text(FIRST_DONE);
+	if (!info || !strstr(info,"config_ur0=") || !strstr(info,"config_ux0=")) {
+		free(info); LOGE("Incomplete first backup"); finish(&p,1); return;
+	}
 	int had_ur0 = info && strstr(info, "config_ur0=1") != NULL;
 	int had_ux0 = info && strstr(info, "config_ux0=1") != NULL;
 	free(info);
@@ -1235,11 +1173,9 @@ static void op_restore(void)
 		}
 	}
 	if (!sum_eq(&a, &orig_sum)) {
-		if (prepare_restore(&p, 0) < 0) { finish(&p, 1); return; }
-		p.db_check = 0;
+		if (prepare_restore(&p) < 0) { finish(&p, 1); return; }
 		LOG(TR("app.db will be restored from the first backup.", "app.db ilk yedekten geri yüklenecek."));
-		LOGW(TR("Note: bubbles of apps installed after the first backup may disappear.",
-		        "Not: ilk yedekten sonra kurulan uygulamaların balonları kaybolabilir."));
+		LOG(TR("Restore stops if app lists differ.", "Uygulama listeleri farklıysa geri yükleme durur."));
 	} else {
 		LOG(TR("app.db is the same as the first backup.", "app.db ilk yedekle aynı."));
 	}
@@ -1249,6 +1185,7 @@ static void op_restore(void)
 	for (int i = 0; i < 2; i++) {
 		char *cur = read_text(cfg_paths[i]);
 		char *nw = NULL;
+		if (!cur && exists(cfg_paths[i])) { LOGE("Cannot read config"); finish(&p,1); return; }
 		if (had[i]) nw = read_text(saved[i]);
 		else if (cur && cfg_has_plugin(cur)) nw = cfg_remove_plugin(cur);  /* yedekte yoktu */
 		if (nw) {
@@ -1457,10 +1394,7 @@ static int confirm_restore_update(void)
 	       "that update (folders, order, names) is lost.",
 	       "• app.db, %s ile değiştirilecek. O güncellemeden sonra ana ekranda yapılan "
 	       "tüm değişiklikler (klasörler, sıralama, adlar) kaybolur."), UPD_DB);
-	LOG(TR("• Bubbles of apps installed after the update may disappear from the "
-	       "home screen; the apps themselves are not deleted.",
-	       "• Güncellemeden sonra kurulan uygulamaların balonları ana ekrandan kaybolabilir; "
-	       "uygulamaların kendisi silinmez."));
+	LOG(TR("Restore stops if app lists differ.", "Uygulama listeleri farklıysa geri yükleme durur."));
 	LOG(TR("• The plugin and config.txt are not changed.", "• Eklenti ve config.txt değişmez."));
 	LOG(TR("• The current app.db is kept as %s.", "• Şu anki app.db, %s olarak saklanır."), ORIG_DB);
 	confirm_restart_note();
@@ -1489,16 +1423,7 @@ static int confirm_layout_restore(int i)
 	        "Dikkat: ana ekran %s tarihindeki haline döner."), LAY[i].when);
 	LOG(TR("• Every home screen change made after that (folders, order, names) is lost.",
 	       "• O tarihten sonra ana ekranda yapılan tüm değişiklikler (klasörler, sıralama, adlar) kaybolur."));
-	if (lost < 0 || ghost < 0)
-		LOGW(TR("• The app lists could not be compared: %s", "• Uygulama listeleri karşılaştırılamadı: %s"), db_error());
-	if (lost > 0)
-		LOGW(TR("• %d app(s) installed since then will lose their bubble. The apps are not deleted: "
-		        "Refresh LiveArea in VitaShell can bring homebrew bubbles back.",
-		        "• O tarihten sonra kurulan %d uygulamanın balonu kaybolacak. Uygulamalar silinmez: "
-		        "VitaShell'deki Refresh LiveArea, homebrew balonlarını geri getirebilir."), lost);
-	if (ghost > 0)
-		LOGW(TR("• %d app(s) in the saved layout are no longer installed; their bubbles will not open.",
-		        "• Kayıtlı düzendeki %d uygulama artık kurulu değil; balonları açılmaz."), ghost);
+	if (lost || ghost) LOGW("Restore requires identical app lists. They will be checked again.");
 	LOG(TR("• The plugin and config.txt are not changed.", "• Eklenti ve config.txt değişmez."));
 	LOG(TR("• The current app.db is kept as %s.", "• Şu anki app.db, %s olarak saklanır."), ORIG_DB);
 	confirm_restart_note();
@@ -1558,10 +1483,7 @@ static int confirm_restore(void)
 	       "the first backup (folders, order, names) is lost.",
 	       "• app.db, %s/app.db ile değiştirilecek. İlk yedekten sonra ana ekranda yapılan "
 	       "tüm değişiklikler (klasörler, sıralama, adlar) kaybolur."), FIRST_DIR);
-	LOG(TR("• Bubbles of apps installed after the first backup may disappear from the "
-	       "home screen; the apps themselves are not deleted.",
-	       "• İlk yedekten sonra kurulan uygulamaların balonları ana ekrandan kaybolabilir; "
-	       "uygulamaların kendisi silinmez."));
+	LOG(TR("Restore stops if app lists differ.", "Uygulama listeleri farklıysa geri yükleme durur."));
 	LOG(TR("• config.txt goes back to its first backup state (if the plugin line was "
 	       "not there, it is removed). The plugin file is not deleted.",
 	       "• config.txt ilk yedekteki haline döner (eklenti satırı orada yoksa silinir). "
@@ -1729,6 +1651,8 @@ int main(void)
 		fatal_screen(TR("Cannot register the SQLite file layer.", "SQLite dosya katmanı kaydedilemedi."), NULL);
 	db_set_vfs(NEST_VFS_NAME);
 
+	if (exists(LIVE_DB ".nest_old") || exists(CFG_UR0 ".nest_old") || exists(CFG_UX0 ".nest_old") || exists(PLUGIN_DST ".nest_old"))
+		fatal_screen("Interrupted installation. Preserve .nest_old files.", "Check backups before continuing.");
 	if (!exists(LIVE_DB))
 		fatal_screen(TR("Cannot read ur0:shell/db/app.db.", "ur0:shell/db/app.db okunamıyor."),
 		             TR("'Enable Unsafe Homebrew' must be on in HENkaku settings.",

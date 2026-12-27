@@ -76,13 +76,17 @@ int cfg_has_plugin(const char *text)
 
 int cfg_plugin_in_main(const char *text)
 {
-	line_t ln; const char *p = text; int in_main = 0;
+	line_t ln; const char *p = text; int in_main = 0, found = 0;
 	while (next_line(&p, &ln)) {
 		const char *n; int nl;
 		if (is_section(ln, &n, &nl)) { in_main = is_main_section(ln); continue; }
-		if (in_main && is_plugin_line(ln)) return 1;
+		if (!is_plugin_line(ln)) continue;
+		trim(&ln.s, &ln.len);
+		if (!in_main || found || ln.len != (int)strlen(PLUGIN_LINE) ||
+		    memcmp(ln.s, PLUGIN_LINE, ln.len)) return 0;
+		found = 1;
 	}
-	return 0;
+	return found;
 }
 
 /* Basit buyuyen tampon */
